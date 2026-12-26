@@ -2,17 +2,16 @@ pub mod capture;
 pub mod clipboard;
 pub mod keyboard;
 pub mod shm;
-pub mod virtual_input;
 
-mod ai_ctrl;
 mod capture_ctrl;
 mod dispatch;
 mod dock_ctrl;
 mod surface;
+mod wpe_ctrl;
 
 use surface::{
-    ActiveMode, AiPromptDrag, CallbackKind, ExtCapJob, ExtToplevelEntry, FracScaleTarget,
-    LayerSurfaceBuf, MagnifierState, OutputEntry, PendingClipSource, PointerSurface, WlrCapJob,
+    ActiveMode, CallbackKind, ExtCapJob, ExtToplevelEntry, FracScaleTarget, LayerSurfaceBuf,
+    MagnifierState, OutputEntry, PendingClipSource, PointerSurface, WlrCapJob,
 };
 
 use crate::apps::icons::{IconCache, PrewarmedIcons};
@@ -29,7 +28,7 @@ use crate::ui::dock::{DockHit, DockItem, DockState};
 use crate::ui::draw::{fill_rect, render_snap_preview, TextRenderer};
 use crate::ui::overview::{
     build_overview_bg_pixmap, ease_out_cubic, ease_out_quart, ease_out_quint, DraggedWindow,
-    HitTarget, OverlayViewMode, OverviewState, OverviewWindow, RectF,
+    HitTarget, OpenFolderKind, OverlayViewMode, OverviewState, OverviewWindow, RectF, RootGridItem,
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
 use crate::ui::settings::{SettingsHit, SettingsState, SettingsTab};
@@ -138,9 +137,6 @@ struct AppState {
     ext_data_dev: Option<ext_data_control_device_v1::ExtDataControlDeviceV1>,
     wlr_data_mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
     wlr_data_dev: Option<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1>,
-    vp_mgr: Option<wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
-    vk_mgr: Option<wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
-    virtual_input: virtual_input::VirtualInput,
 
     // Tracked protocol state
     outputs: Vec<OutputEntry>,
@@ -198,15 +194,6 @@ struct AppState {
     last_switcher_commit: Option<Instant>,
     pending_activate: Option<(WindowInfo, String)>,
     pending_actions: Vec<KeyAction>,
-    ai: crate::ai::AiRuntime,
-    ai_overlay_surf: Option<LayerSurfaceBuf>,
-    ai_prompt_surf: Option<LayerSurfaceBuf>,
-    ai_overlay_dirty: bool,
-    ai_prompt_hits: Vec<(RectF, crate::ui::assistant::AiPromptHit)>,
-    ai_prompt_hover: Option<crate::ui::assistant::AiPromptHit>,
-    ai_prompt_drag: Option<AiPromptDrag>,
-    ai_prompt_kb_mode: zwlr_layer_surface_v1::KeyboardInteractivity,
-    ai_prompt_kb_focused: bool,
     wpe_steam_config_path: Option<std::path::PathBuf>,
     wpe_cfg_mtime: Option<std::time::SystemTime>,
     last_wpe_check: Option<Instant>,
@@ -277,9 +264,6 @@ impl AppState {
             ext_data_dev: None,
             wlr_data_mgr: None,
             wlr_data_dev: None,
-            vp_mgr: None,
-            vk_mgr: None,
-            virtual_input: virtual_input::VirtualInput::new(),
             outputs: Vec::new(),
             ext_toplevels: Vec::new(),
             ext_caps: HashMap::new(),
@@ -334,15 +318,6 @@ impl AppState {
             last_switcher_commit: None,
             pending_activate: None,
             pending_actions: Vec::new(),
-            ai: crate::ai::AiRuntime::new(),
-            ai_overlay_surf: None,
-            ai_prompt_surf: None,
-            ai_overlay_dirty: false,
-            ai_prompt_hits: Vec::new(),
-            ai_prompt_hover: None,
-            ai_prompt_drag: None,
-            ai_prompt_kb_mode: zwlr_layer_surface_v1::KeyboardInteractivity::None,
-            ai_prompt_kb_focused: false,
             wpe_steam_config_path: crate::wallpaper_engine::steam_wpe_config_path(),
             wpe_cfg_mtime: None,
             last_wpe_check: None,
@@ -575,11 +550,7 @@ impl AppState {
             Some(Some(addr)) => {
                 let changed = self.last_active_hypr_addr.as_deref() != Some(addr.as_str());
                 self.last_active_hypr_addr = Some(addr.clone());
-                if changed && self.pointer_surface != PointerSurface::AiPrompt {
-                    self.collapse_ai_prompt_if_unfocused();
-                }
                 if changed
-                    && self.config.focus_on_activate
                     && self.config.window_mode == "floating"
                     && matches!(self.active_mode, ActiveMode::None)
                 {
@@ -589,7 +560,13 @@ impl AppState {
                         .into_iter()
                         .find(|w| w.id.eq_ignore_ascii_case(&addr))
                     {
-                        if w.focused && w.floating && !w.fullscreen {
+                        if w.focused && w.fullscreen {
+                            self.compositor_backend.lower_windows_over_fullscreen(&addr);
+                        } else if self.config.focus_on_activate
+                            && w.focused
+                            && w.floating
+                            && !w.fullscreen
+                        {
                             let _ = self.compositor_backend.bring_window_to_top(&addr);
                         }
                     }
@@ -661,7 +638,6 @@ impl AppState {
         } else if self.reusable_overlay_scratch.is_some() {
             surf.scratch = self.reusable_overlay_scratch.take();
         }
-        self.collapse_ai_prompt_if_unfocused();
         self.overlay = Some(surf);
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
@@ -674,23 +650,6 @@ impl AppState {
             {
                 break;
             }
-        }
-        // Re-raise AI surfaces strictly above the newly mapped overlay (Overview / Settings / Switcher).
-        if self.ai_overlay_surf.is_some()
-            || self.ai_prompt_surf.is_some()
-            || self.ai.hud.has_overlay_visuals()
-            || self.ai.hud.has_prompt_window()
-        {
-            if let Some(s) = self.ai_overlay_surf.take() {
-                s.destroy();
-            }
-            if let Some(s) = self.ai_prompt_surf.take() {
-                s.destroy();
-            }
-            self.ai_prompt_kb_mode = zwlr_layer_surface_v1::KeyboardInteractivity::None;
-            self.ai_prompt_kb_focused = false;
-            self.ai_overlay_dirty = true;
-            self.sync_ai_surfaces(qh, eq);
         }
         Ok(())
     }
@@ -844,6 +803,7 @@ impl AppState {
         let reusable_stage = self.reusable_overview_stage.take();
         ov_state.install_reusable_caches(reusable_bg, reusable_stage);
         ov_state.hidden_apps = self.config.hidden_apps.clone();
+        ov_state.app_folders = self.config.app_folders.clone();
         let raw_wins_for_dock: Vec<WindowInfo> =
             ov_state.windows.iter().map(|w| w.info.clone()).collect();
         ov_state
@@ -882,13 +842,9 @@ impl AppState {
             let target = match t.trim().to_ascii_lowercase().as_str() {
                 "shortcuts" | "keys" | "hotkeys" => SettingsTab::Shortcuts,
                 "wallpapers" | "wallpaper" | "we" | "wpe" => SettingsTab::Wallpapers,
-                "ai" | "assistant" => SettingsTab::Assistant,
                 _ => SettingsTab::General,
             };
             st.set_tab(target);
-        }
-        if st.tab == SettingsTab::Assistant {
-            st.ensure_opencode_loaded(&self.config);
         }
         self.active_mode = ActiveMode::Settings(st);
         self.anim_start = Some(Instant::now());
@@ -1000,6 +956,7 @@ impl AppState {
         self.wallpaper_cache.invalidate();
         self.reusable_overview_bg = None;
         if let ActiveMode::Settings(st) = &mut self.active_mode {
+            st.refresh_wpe();
             st.set_status(
                 crate::i18n::tr("Обои остановлены", "Wallpaper stopped"),
                 false,
@@ -1531,132 +1488,79 @@ impl AppState {
                 }
                 _ => {}
             },
-            ActiveMode::Settings(st) => {
-                if st.wake_field_focused {
-                    let sync_wake = |ai: &mut crate::config::AiConfig, draft: &str| {
-                        ai.wake_words = draft
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect();
-                    };
-                    match action {
-                        KeyAction::Escape | KeyAction::Enter => {
-                            st.wake_field_focused = false;
-                            st.wake_field_all_selected = false;
-                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
-                            let _ = self.config.save();
-                            st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
-                            self.needs_redraw = true;
-                        }
-                        KeyAction::SelectAll => {
-                            st.wake_field_all_selected = true;
-                            self.needs_redraw = true;
-                        }
-                        KeyAction::Backspace => {
-                            if st.wake_field_all_selected {
-                                st.wake_words_draft.clear();
-                                st.wake_field_all_selected = false;
-                            } else {
-                                st.wake_words_draft.pop();
-                            }
-                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
-                            let _ = self.config.save();
-                            st.caret_visible = true;
-                            self.last_caret_toggle = Instant::now();
-                            self.needs_redraw = true;
-                        }
-                        KeyAction::DeleteWord => {
-                            if st.wake_field_all_selected {
-                                st.wake_words_draft.clear();
-                                st.wake_field_all_selected = false;
-                            } else {
-                                let trimmed = st.wake_words_draft.trim_end().to_string();
-                                if let Some(pos) = trimmed
-                                    .rfind(|c: char| c.is_whitespace() || c == '/' || c == ',')
-                                {
-                                    st.wake_words_draft = trimmed[..pos].to_string();
-                                } else {
-                                    st.wake_words_draft.clear();
-                                }
-                            }
-                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
-                            let _ = self.config.save();
-                            self.needs_redraw = true;
-                        }
-                        KeyAction::ClearLine => {
-                            st.wake_words_draft.clear();
-                            st.wake_field_all_selected = false;
-                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
-                            let _ = self.config.save();
-                            self.needs_redraw = true;
-                        }
-                        KeyAction::Paste => {
-                            if let Some(pasted) = crate::wayland::clipboard::read_clipboard_text() {
-                                if st.wake_field_all_selected {
-                                    st.wake_words_draft.clear();
-                                    st.wake_field_all_selected = false;
-                                }
-                                st.wake_words_draft.push_str(&pasted);
-                                sync_wake(&mut self.config.ai, &st.wake_words_draft);
-                                let _ = self.config.save();
-                                st.caret_visible = true;
-                                self.last_caret_toggle = Instant::now();
-                                self.needs_redraw = true;
-                            }
-                        }
-                        KeyAction::Char(s) => {
-                            if st.wake_field_all_selected {
-                                st.wake_words_draft.clear();
-                                st.wake_field_all_selected = false;
-                            }
-                            st.wake_words_draft.push_str(&s);
-                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
-                            let _ = self.config.save();
-                            st.caret_visible = true;
-                            self.last_caret_toggle = Instant::now();
-                            self.needs_redraw = true;
-                        }
-                        _ => {}
-                    }
-                    return;
-                }
-                if st.model_dropdown_open {
-                    if matches!(action, KeyAction::Escape | KeyAction::Enter) {
-                        st.model_dropdown_open = false;
+            ActiveMode::Settings(st) => match action {
+                KeyAction::Escape => {
+                    if !st.cancel_recording() {
+                        self.close_overlay();
+                    } else {
                         self.needs_redraw = true;
                     }
-                    return;
                 }
-                match action {
-                    KeyAction::Escape => {
-                        if !st.cancel_recording() {
-                            self.close_overlay();
+                KeyAction::Tab | KeyAction::ShiftTab => {
+                    let forward = action == KeyAction::Tab;
+                    let next = match (st.tab, forward) {
+                        (SettingsTab::General, true) => SettingsTab::Shortcuts,
+                        (SettingsTab::Shortcuts, true) => SettingsTab::Wallpapers,
+                        (SettingsTab::Wallpapers, true) => SettingsTab::General,
+                        (SettingsTab::General, false) => SettingsTab::Wallpapers,
+                        (SettingsTab::Shortcuts, false) => SettingsTab::General,
+                        (SettingsTab::Wallpapers, false) => SettingsTab::Shortcuts,
+                    };
+                    st.set_tab(next);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Left | KeyAction::Right => {
+                    if st.tab == SettingsTab::General && st.selected_idx == 0 {
+                        let order = ["auto", "en", "ru"];
+                        let cur = match self.config.language.trim().to_ascii_lowercase().as_str() {
+                            "ru" | "rus" | "russian" => 2usize,
+                            "en" | "eng" | "english" => 1usize,
+                            _ => 0usize,
+                        };
+                        let next_idx = if action == KeyAction::Right {
+                            (cur + 1) % order.len()
                         } else {
-                            self.needs_redraw = true;
-                        }
-                    }
-                    KeyAction::Tab | KeyAction::ShiftTab => {
-                        let forward = action == KeyAction::Tab;
+                            (cur + order.len() - 1) % order.len()
+                        };
+                        self.config.language = order[next_idx].to_string();
+                        let _ = self.config.save();
+                        crate::i18n::set_language(&self.config.language);
+                        self.apps.set_lang(crate::i18n::app_lang_code());
+                        st.set_status(crate::i18n::tr("Язык обновлён", "Language updated"), false);
+                        self.dock_dirty = true;
+                    } else {
+                        let forward = action == KeyAction::Right;
                         let next = match (st.tab, forward) {
                             (SettingsTab::General, true) => SettingsTab::Shortcuts,
                             (SettingsTab::Shortcuts, true) => SettingsTab::Wallpapers,
-                            (SettingsTab::Wallpapers, true) => SettingsTab::Assistant,
-                            (SettingsTab::Assistant, true) => SettingsTab::General,
-                            (SettingsTab::General, false) => SettingsTab::Assistant,
+                            (SettingsTab::Wallpapers, true) => SettingsTab::General,
+                            (SettingsTab::General, false) => SettingsTab::Wallpapers,
                             (SettingsTab::Shortcuts, false) => SettingsTab::General,
                             (SettingsTab::Wallpapers, false) => SettingsTab::Shortcuts,
-                            (SettingsTab::Assistant, false) => SettingsTab::Wallpapers,
                         };
                         st.set_tab(next);
-                        if st.tab == SettingsTab::Assistant {
-                            st.ensure_opencode_loaded(&self.config);
-                        }
+                    }
+                    self.needs_redraw = true;
+                }
+                KeyAction::Down => {
+                    let count = match st.tab {
+                        SettingsTab::General => 1 + self.config.toggle_items().len(),
+                        SettingsTab::Shortcuts => self.config.shortcuts.entries().len(),
+                        SettingsTab::Wallpapers => 0,
+                    };
+                    if count > 0 {
+                        st.selected_idx = (st.selected_idx + 1).min(count - 1);
                         self.needs_redraw = true;
                     }
-                    KeyAction::Left | KeyAction::Right => {
-                        if st.tab == SettingsTab::General && st.selected_idx == 0 {
+                }
+                KeyAction::Up => {
+                    st.selected_idx = st.selected_idx.saturating_sub(1);
+                    self.needs_redraw = true;
+                }
+                KeyAction::Enter => match st.tab {
+                    SettingsTab::General => {
+                        let sel = st.selected_idx;
+                        if sel == 0 {
                             let order = ["auto", "en", "ru"];
                             let cur =
                                 match self.config.language.trim().to_ascii_lowercase().as_str() {
@@ -1664,12 +1568,7 @@ impl AppState {
                                     "en" | "eng" | "english" => 1usize,
                                     _ => 0usize,
                                 };
-                            let next_idx = if action == KeyAction::Right {
-                                (cur + 1) % order.len()
-                            } else {
-                                (cur + order.len() - 1) % order.len()
-                            };
-                            self.config.language = order[next_idx].to_string();
+                            self.config.language = order[(cur + 1) % order.len()].to_string();
                             let _ = self.config.save();
                             crate::i18n::set_language(&self.config.language);
                             self.apps.set_lang(crate::i18n::app_lang_code());
@@ -1678,82 +1577,26 @@ impl AppState {
                                 false,
                             );
                             self.dock_dirty = true;
+                            self.needs_redraw = true;
                         } else {
-                            let forward = action == KeyAction::Right;
-                            let next = match (st.tab, forward) {
-                                (SettingsTab::General, true) => SettingsTab::Shortcuts,
-                                (SettingsTab::Shortcuts, true) => SettingsTab::Wallpapers,
-                                (SettingsTab::Wallpapers, true) => SettingsTab::Assistant,
-                                (SettingsTab::Assistant, true) => SettingsTab::General,
-                                (SettingsTab::General, false) => SettingsTab::Assistant,
-                                (SettingsTab::Shortcuts, false) => SettingsTab::General,
-                                (SettingsTab::Wallpapers, false) => SettingsTab::Shortcuts,
-                                (SettingsTab::Assistant, false) => SettingsTab::Wallpapers,
-                            };
-                            st.set_tab(next);
-                            if st.tab == SettingsTab::Assistant {
-                                st.ensure_opencode_loaded(&self.config);
+                            let items = self.config.toggle_items();
+                            if let Some((id, _, _)) = items.get(sel - 1) {
+                                let id_owned = (*id).to_string();
+                                self.apply_toggle_setting(&id_owned);
                             }
                         }
-                        self.needs_redraw = true;
                     }
-                    KeyAction::Down => {
-                        let count = match st.tab {
-                            SettingsTab::General => 1 + self.config.toggle_items().len(),
-                            SettingsTab::Shortcuts => self.config.shortcuts.entries().len(),
-                            SettingsTab::Wallpapers | SettingsTab::Assistant => 0,
-                        };
-                        if count > 0 {
-                            st.selected_idx = (st.selected_idx + 1).min(count - 1);
+                    SettingsTab::Shortcuts => {
+                        let entries = self.config.shortcuts.entries();
+                        if let Some((id, _, _)) = entries.get(st.selected_idx) {
+                            st.start_recording((*id).to_string());
                             self.needs_redraw = true;
                         }
                     }
-                    KeyAction::Up => {
-                        st.selected_idx = st.selected_idx.saturating_sub(1);
-                        self.needs_redraw = true;
-                    }
-                    KeyAction::Enter => match st.tab {
-                        SettingsTab::General => {
-                            let sel = st.selected_idx;
-                            if sel == 0 {
-                                let order = ["auto", "en", "ru"];
-                                let cur =
-                                    match self.config.language.trim().to_ascii_lowercase().as_str()
-                                    {
-                                        "ru" | "rus" | "russian" => 2usize,
-                                        "en" | "eng" | "english" => 1usize,
-                                        _ => 0usize,
-                                    };
-                                self.config.language = order[(cur + 1) % order.len()].to_string();
-                                let _ = self.config.save();
-                                crate::i18n::set_language(&self.config.language);
-                                self.apps.set_lang(crate::i18n::app_lang_code());
-                                st.set_status(
-                                    crate::i18n::tr("Язык обновлён", "Language updated"),
-                                    false,
-                                );
-                                self.dock_dirty = true;
-                                self.needs_redraw = true;
-                            } else {
-                                let items = self.config.toggle_items();
-                                if let Some((id, _, _)) = items.get(sel - 1) {
-                                    let id_owned = (*id).to_string();
-                                    self.apply_toggle_setting(&id_owned);
-                                }
-                            }
-                        }
-                        SettingsTab::Shortcuts => {
-                            let entries = self.config.shortcuts.entries();
-                            if let Some((id, _, _)) = entries.get(st.selected_idx) {
-                                st.start_recording((*id).to_string());
-                                self.needs_redraw = true;
-                            }
-                        }
-                        SettingsTab::Wallpapers | SettingsTab::Assistant => {}
-                    },
-                    _ => {}
-                }
-            }
+                    SettingsTab::Wallpapers => {}
+                },
+                _ => {}
+            },
             ActiveMode::Magnifier(_) => {
                 if action == KeyAction::Escape {
                     self.zoom.reset();
@@ -1797,254 +1640,360 @@ impl AppState {
                 }
                 _ => {}
             },
-            ActiveMode::Overview(ov) => match action {
-                KeyAction::Escape => {
-                    if ov.close_app_menu() || ov.dock.close_context_menu() {
-                        self.needs_redraw = true;
-                    } else if !ov.search_query.is_empty() {
-                        ov.search_query.clear();
-                        ov.search_all_selected = false;
-                        ov.selected_index = 0;
-                        self.needs_redraw = true;
-                    } else if ov.viewing_hidden_folder {
-                        ov.viewing_hidden_folder = false;
-                        ov.selected_index = 0;
-                        ov.scroll_y = 0.0;
-                        self.needs_redraw = true;
-                    } else {
-                        self.close_overlay();
+            ActiveMode::Overview(ov) => {
+                if ov.is_renaming_folder() {
+                    match action {
+                        KeyAction::Escape => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                f.renaming = false;
+                                f.rename_all_selected = false;
+                            }
+                            self.needs_redraw = true;
+                        }
+                        KeyAction::Enter => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                if let OpenFolderKind::User(fid) = &f.kind {
+                                    self.config.rename_app_folder(fid, &f.rename_draft);
+                                    ov.app_folders = self.config.app_folders.clone();
+                                }
+                                f.renaming = false;
+                                f.rename_all_selected = false;
+                            }
+                            self.needs_redraw = true;
+                        }
+                        KeyAction::SelectAll => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                f.rename_all_selected = true;
+                            }
+                            self.needs_redraw = true;
+                        }
+                        KeyAction::Backspace => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                if f.rename_all_selected {
+                                    f.rename_draft.clear();
+                                    f.rename_all_selected = false;
+                                } else {
+                                    f.rename_draft.pop();
+                                }
+                            }
+                            ov.caret_visible = true;
+                            self.last_caret_toggle = Instant::now();
+                            self.needs_redraw = true;
+                        }
+                        KeyAction::DeleteWord => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                if f.rename_all_selected {
+                                    f.rename_draft.clear();
+                                    f.rename_all_selected = false;
+                                } else {
+                                    let trimmed = f.rename_draft.trim_end().to_string();
+                                    if let Some(pos) = trimmed.rfind(char::is_whitespace) {
+                                        f.rename_draft = trimmed[..pos].to_string();
+                                    } else {
+                                        f.rename_draft.clear();
+                                    }
+                                }
+                            }
+                            self.needs_redraw = true;
+                        }
+                        KeyAction::ClearLine => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                f.rename_draft.clear();
+                                f.rename_all_selected = false;
+                            }
+                            self.needs_redraw = true;
+                        }
+                        KeyAction::Paste => {
+                            if let Some(pasted) = crate::wayland::clipboard::read_clipboard_text() {
+                                if let Some(ref mut f) = ov.open_folder {
+                                    if f.rename_all_selected {
+                                        f.rename_draft.clear();
+                                        f.rename_all_selected = false;
+                                    }
+                                    f.rename_draft.push_str(&pasted);
+                                }
+                                ov.caret_visible = true;
+                                self.last_caret_toggle = Instant::now();
+                                self.needs_redraw = true;
+                            }
+                        }
+                        KeyAction::Char(s) => {
+                            if let Some(ref mut f) = ov.open_folder {
+                                if f.rename_all_selected {
+                                    f.rename_draft.clear();
+                                    f.rename_all_selected = false;
+                                }
+                                f.rename_draft.push_str(&s);
+                            }
+                            ov.caret_visible = true;
+                            self.last_caret_toggle = Instant::now();
+                            self.needs_redraw = true;
+                        }
+                        _ => {}
                     }
+                    return;
                 }
-                KeyAction::SelectAll => {
-                    if !ov.search_query.is_empty() {
-                        ov.search_all_selected = true;
-                        self.needs_redraw = true;
-                    }
-                }
-                KeyAction::Backspace => {
-                    if ov.search_all_selected {
-                        ov.search_query.clear();
-                        ov.search_all_selected = false;
-                    } else {
-                        ov.search_query.pop();
-                    }
-                    ov.selected_index = 0;
-                    ov.caret_visible = true;
-                    self.last_caret_toggle = Instant::now();
-                    self.needs_redraw = true;
-                }
-                KeyAction::DeleteWord => {
-                    if ov.search_all_selected {
-                        ov.search_query.clear();
-                        ov.search_all_selected = false;
-                    } else {
-                        let trimmed = ov.search_query.trim_end().to_string();
-                        if let Some(pos) = trimmed.rfind(char::is_whitespace) {
-                            ov.search_query = trimmed[..pos + 1].to_string();
-                        } else {
+                match action {
+                    KeyAction::Escape => {
+                        if ov.close_app_menu() || ov.dock.close_context_menu() {
+                            self.needs_redraw = true;
+                        } else if !ov.search_query.is_empty() {
                             ov.search_query.clear();
+                            ov.search_all_selected = false;
+                            ov.selected_index = 0;
+                            self.needs_redraw = true;
+                        } else if ov.close_open_folder() {
+                            self.needs_redraw = true;
+                        } else {
+                            self.close_overlay();
                         }
                     }
-                    ov.selected_index = 0;
-                    self.needs_redraw = true;
-                }
-                KeyAction::ClearLine => {
-                    ov.search_query.clear();
-                    ov.search_all_selected = false;
-                    ov.selected_index = 0;
-                    self.needs_redraw = true;
-                }
-                KeyAction::Paste => {
-                    if let Some(pasted) = crate::wayland::clipboard::read_clipboard_text() {
+                    KeyAction::SelectAll => {
+                        if !ov.search_query.is_empty() {
+                            ov.search_all_selected = true;
+                            self.needs_redraw = true;
+                        }
+                    }
+                    KeyAction::Backspace => {
                         if ov.search_all_selected {
                             ov.search_query.clear();
                             ov.search_all_selected = false;
+                        } else {
+                            ov.search_query.pop();
                         }
-                        ov.search_query.push_str(&pasted);
                         ov.selected_index = 0;
                         ov.caret_visible = true;
                         self.last_caret_toggle = Instant::now();
                         self.needs_redraw = true;
                     }
-                }
-                KeyAction::Char(s) => {
-                    if ov.search_all_selected {
-                        ov.search_query.clear();
-                        ov.search_all_selected = false;
-                    }
-                    ov.search_query.push_str(&s);
-                    ov.selected_index = 0;
-                    ov.caret_visible = true;
-                    self.last_caret_toggle = Instant::now();
-                    self.needs_redraw = true;
-                }
-                KeyAction::Tab => {
-                    if ov.search_query.is_empty() {
-                        ov.mode = match ov.mode {
-                            OverlayViewMode::Overview => OverlayViewMode::AppGrid,
-                            OverlayViewMode::AppGrid => OverlayViewMode::Overview,
-                        };
-                        ov.selected_index = 0;
-                        ov.scroll_y = 0.0;
-                    } else {
-                        let (win_hits, app_hits) = ov.search_results(&self.apps);
-                        let total = win_hits.len().min(5) + app_hits.len();
-                        if total > 0 {
-                            ov.selected_index = (ov.selected_index + 1).min(total - 1);
-                        }
-                    }
-                    self.needs_redraw = true;
-                }
-                KeyAction::ShiftTab => {
-                    if !ov.search_query.is_empty() {
-                        ov.selected_index = ov.selected_index.saturating_sub(1);
-                        self.needs_redraw = true;
-                    }
-                }
-                KeyAction::Right => {
-                    ov.search_all_selected = false;
-                    if !ov.search_query.is_empty() {
-                        let (win_hits, app_hits) = ov.search_results(&self.apps);
-                        let total = win_hits.len().min(5) + app_hits.len();
-                        if total > 0 {
-                            ov.selected_index = (ov.selected_index + 1).min(total - 1);
-                        }
-                    } else if ov.mode == OverlayViewMode::AppGrid {
-                        ov.move_app_grid_selection(1, 0, &self.apps);
-                    } else {
-                        let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
-                        if count > 0 && ov.selected_index + 1 < count {
-                            ov.selected_index += 1;
-                        } else if ov.select_workspace(ov.selected_ws_idx.saturating_add(1)) {
-                            self.ws_anim_start = Some(Instant::now());
-                        }
-                    }
-                    self.needs_redraw = true;
-                }
-                KeyAction::Down => {
-                    ov.search_all_selected = false;
-                    if !ov.search_query.is_empty() {
-                        let (win_hits, app_hits) = ov.search_results(&self.apps);
-                        let total = win_hits.len().min(5) + app_hits.len();
-                        if total > 0 {
-                            ov.selected_index = (ov.selected_index + 1).min(total - 1);
-                        }
-                    } else if ov.mode == OverlayViewMode::AppGrid {
-                        ov.move_app_grid_selection(0, 1, &self.apps);
-                    } else {
-                        let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
-                        let cols = match count {
-                            1 => 1,
-                            2 => 2,
-                            3..=6 => 3,
-                            7..=12 => 4,
-                            _ => 5,
-                        };
-                        if count > 0 {
-                            let cur = ov.selected_index.min(count - 1);
-                            ov.selected_index = if cur + cols < count {
-                                cur + cols
-                            } else if cur / cols < (count - 1) / cols {
-                                count - 1
+                    KeyAction::DeleteWord => {
+                        if ov.search_all_selected {
+                            ov.search_query.clear();
+                            ov.search_all_selected = false;
+                        } else {
+                            let trimmed = ov.search_query.trim_end().to_string();
+                            if let Some(pos) = trimmed.rfind(char::is_whitespace) {
+                                ov.search_query = trimmed[..pos + 1].to_string();
                             } else {
-                                cur
-                            };
-                        }
-                    }
-                    self.needs_redraw = true;
-                }
-                KeyAction::Left => {
-                    ov.search_all_selected = false;
-                    if !ov.search_query.is_empty() {
-                        ov.selected_index = ov.selected_index.saturating_sub(1);
-                    } else if ov.mode == OverlayViewMode::AppGrid {
-                        ov.move_app_grid_selection(-1, 0, &self.apps);
-                    } else if ov.selected_index > 0 {
-                        ov.selected_index -= 1;
-                    } else if ov.selected_ws_idx > 0 && ov.select_workspace(ov.selected_ws_idx - 1)
-                    {
-                        self.ws_anim_start = Some(Instant::now());
-                    }
-                    self.needs_redraw = true;
-                }
-                KeyAction::Up => {
-                    ov.search_all_selected = false;
-                    if !ov.search_query.is_empty() {
-                        ov.selected_index = ov.selected_index.saturating_sub(1);
-                    } else if ov.mode == OverlayViewMode::AppGrid {
-                        ov.move_app_grid_selection(0, -1, &self.apps);
-                    } else {
-                        let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
-                        let cols = match count {
-                            1 => 1,
-                            2 => 2,
-                            3..=6 => 3,
-                            7..=12 => 4,
-                            _ => 5,
-                        };
-                        if count > 0 {
-                            let cur = ov.selected_index.min(count - 1);
-                            if cur >= cols {
-                                ov.selected_index = cur - cols;
+                                ov.search_query.clear();
                             }
                         }
+                        ov.selected_index = 0;
+                        self.needs_redraw = true;
                     }
+                    KeyAction::ClearLine => {
+                        ov.search_query.clear();
+                        ov.search_all_selected = false;
+                        ov.selected_index = 0;
+                        self.needs_redraw = true;
+                    }
+                    KeyAction::Paste => {
+                        if let Some(pasted) = crate::wayland::clipboard::read_clipboard_text() {
+                            ov.close_open_folder();
+                            if ov.search_all_selected {
+                                ov.search_query.clear();
+                                ov.search_all_selected = false;
+                            }
+                            ov.search_query.push_str(&pasted);
+                            ov.selected_index = 0;
+                            ov.caret_visible = true;
+                            self.last_caret_toggle = Instant::now();
+                            self.needs_redraw = true;
+                        }
+                    }
+                    KeyAction::Char(s) => {
+                        ov.close_open_folder();
+                        if ov.search_all_selected {
+                            ov.search_query.clear();
+                            ov.search_all_selected = false;
+                        }
+                        ov.search_query.push_str(&s);
+                        ov.selected_index = 0;
+                        ov.caret_visible = true;
+                        self.last_caret_toggle = Instant::now();
+                        self.needs_redraw = true;
+                    }
+                    KeyAction::Tab => {
+                        if ov.search_query.is_empty() {
+                            ov.close_open_folder();
+                            ov.mode = match ov.mode {
+                                OverlayViewMode::Overview => OverlayViewMode::AppGrid,
+                                OverlayViewMode::AppGrid => OverlayViewMode::Overview,
+                            };
+                            ov.selected_index = 0;
+                            ov.scroll_y = 0.0;
+                        } else {
+                            let (win_hits, app_hits) = ov.search_results(&self.apps);
+                            let total = win_hits.len().min(5) + app_hits.len();
+                            if total > 0 {
+                                ov.selected_index = (ov.selected_index + 1).min(total - 1);
+                            }
+                        }
+                        self.needs_redraw = true;
+                    }
+                    _ => {
+                        self.handle_overview_nav_key(action);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_overview_nav_key(&mut self, action: KeyAction) {
+        let ActiveMode::Overview(ov) = &mut self.active_mode else {
+            return;
+        };
+        match action {
+            KeyAction::ShiftTab => {
+                if !ov.search_query.is_empty() {
+                    ov.selected_index = ov.selected_index.saturating_sub(1);
                     self.needs_redraw = true;
                 }
-                KeyAction::PageDown => {
-                    if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
-                        let page_rows = (ov.app_grid_view_h / ov.app_grid_row_step.max(1.0))
-                            .floor()
-                            .max(1.0) as isize;
-                        ov.move_app_grid_selection(0, page_rows, &self.apps);
+            }
+            KeyAction::Right => {
+                ov.search_all_selected = false;
+                if !ov.search_query.is_empty() {
+                    let (win_hits, app_hits) = ov.search_results(&self.apps);
+                    let total = win_hits.len().min(5) + app_hits.len();
+                    if total > 0 {
+                        ov.selected_index = (ov.selected_index + 1).min(total - 1);
+                    }
+                } else if ov.mode == OverlayViewMode::AppGrid {
+                    ov.move_app_grid_selection(1, 0, &self.apps);
+                } else {
+                    let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
+                    if count > 0 && ov.selected_index + 1 < count {
+                        ov.selected_index += 1;
                     } else if ov.select_workspace(ov.selected_ws_idx.saturating_add(1)) {
                         self.ws_anim_start = Some(Instant::now());
                     }
-                    self.needs_redraw = true;
                 }
-                KeyAction::PageUp => {
-                    if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
-                        let page_rows = (ov.app_grid_view_h / ov.app_grid_row_step.max(1.0))
-                            .floor()
-                            .max(1.0) as isize;
-                        ov.move_app_grid_selection(0, -page_rows, &self.apps);
-                    } else if ov.selected_ws_idx > 0 && ov.select_workspace(ov.selected_ws_idx - 1)
-                    {
-                        self.ws_anim_start = Some(Instant::now());
+                self.needs_redraw = true;
+            }
+            KeyAction::Down => {
+                ov.search_all_selected = false;
+                if !ov.search_query.is_empty() {
+                    let (win_hits, app_hits) = ov.search_results(&self.apps);
+                    let total = win_hits.len().min(5) + app_hits.len();
+                    if total > 0 {
+                        ov.selected_index = (ov.selected_index + 1).min(total - 1);
                     }
-                    self.needs_redraw = true;
+                } else if ov.mode == OverlayViewMode::AppGrid {
+                    ov.move_app_grid_selection(0, 1, &self.apps);
+                } else {
+                    let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
+                    let cols = match count {
+                        1 => 1,
+                        2 => 2,
+                        3..=6 => 3,
+                        7..=12 => 4,
+                        _ => 5,
+                    };
+                    if count > 0 {
+                        let cur = ov.selected_index.min(count - 1);
+                        ov.selected_index = if cur + cols < count {
+                            cur + cols
+                        } else if cur / cols < (count - 1) / cols {
+                            count - 1
+                        } else {
+                            cur
+                        };
+                    }
                 }
-                KeyAction::Home => {
-                    ov.search_all_selected = false;
+                self.needs_redraw = true;
+            }
+            KeyAction::Left => {
+                ov.search_all_selected = false;
+                if !ov.search_query.is_empty() {
+                    ov.selected_index = ov.selected_index.saturating_sub(1);
+                } else if ov.mode == OverlayViewMode::AppGrid {
+                    ov.move_app_grid_selection(-1, 0, &self.apps);
+                } else if ov.selected_index > 0 {
+                    ov.selected_index -= 1;
+                } else if ov.selected_ws_idx > 0 && ov.select_workspace(ov.selected_ws_idx - 1) {
+                    self.ws_anim_start = Some(Instant::now());
+                }
+                self.needs_redraw = true;
+            }
+            KeyAction::Up => {
+                ov.search_all_selected = false;
+                if !ov.search_query.is_empty() {
+                    ov.selected_index = ov.selected_index.saturating_sub(1);
+                } else if ov.mode == OverlayViewMode::AppGrid {
+                    ov.move_app_grid_selection(0, -1, &self.apps);
+                } else {
+                    let count = ov.windows_in_workspace(ov.selected_ws_idx).len();
+                    let cols = match count {
+                        1 => 1,
+                        2 => 2,
+                        3..=6 => 3,
+                        7..=12 => 4,
+                        _ => 5,
+                    };
+                    if count > 0 {
+                        let cur = ov.selected_index.min(count - 1);
+                        if cur >= cols {
+                            ov.selected_index = cur - cols;
+                        }
+                    }
+                }
+                self.needs_redraw = true;
+            }
+            KeyAction::PageDown => {
+                if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
+                    let (vh, step) = ov
+                        .open_folder
+                        .as_ref()
+                        .map(|f| (f.view_h, f.row_step))
+                        .unwrap_or((ov.app_grid_view_h, ov.app_grid_row_step));
+                    let page_rows = (vh / step.max(1.0)).floor().max(1.0) as isize;
+                    ov.move_app_grid_selection(0, page_rows, &self.apps);
+                } else if ov.select_workspace(ov.selected_ws_idx.saturating_add(1)) {
+                    self.ws_anim_start = Some(Instant::now());
+                }
+                self.needs_redraw = true;
+            }
+            KeyAction::PageUp => {
+                if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
+                    let (vh, step) = ov
+                        .open_folder
+                        .as_ref()
+                        .map(|f| (f.view_h, f.row_step))
+                        .unwrap_or((ov.app_grid_view_h, ov.app_grid_row_step));
+                    let page_rows = (vh / step.max(1.0)).floor().max(1.0) as isize;
+                    ov.move_app_grid_selection(0, -page_rows, &self.apps);
+                } else if ov.selected_ws_idx > 0 && ov.select_workspace(ov.selected_ws_idx - 1) {
+                    self.ws_anim_start = Some(Instant::now());
+                }
+                self.needs_redraw = true;
+            }
+            KeyAction::Home => {
+                ov.search_all_selected = false;
+                if let Some(ref mut f) = ov.open_folder {
+                    f.selected_index = 0;
+                    f.scroll_y = 0.0;
+                } else {
                     ov.selected_index = 0;
                     ov.scroll_y = 0.0;
-                    self.needs_redraw = true;
                 }
-                KeyAction::End => {
-                    ov.search_all_selected = false;
-                    if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
-                        ov.select_app_grid_end(&self.apps);
-                    } else {
-                        ov.scroll_y = ov.max_scroll_y;
-                    }
-                    self.needs_redraw = true;
+                self.needs_redraw = true;
+            }
+            KeyAction::End => {
+                ov.search_all_selected = false;
+                if ov.mode == OverlayViewMode::AppGrid && ov.search_query.is_empty() {
+                    ov.select_app_grid_end(&self.apps);
+                } else {
+                    ov.scroll_y = ov.max_scroll_y;
                 }
-                KeyAction::Enter => {
-                    self.activate_selected_overview_item();
-                }
-                KeyAction::CloseSelected => {
-                    let _ = self.close_selected_in_overlay();
-                }
-                KeyAction::SuperTap
-                | KeyAction::SuperReleased
-                | KeyAction::AltReleased
-                | KeyAction::CtrlReleased
-                | KeyAction::Undo
-                | KeyAction::ScreenshotRegion
-                | KeyAction::ScreenshotOcr
-                | KeyAction::Grave
-                | KeyAction::ShiftGrave => {}
-            },
+                self.needs_redraw = true;
+            }
+            KeyAction::Enter => {
+                self.activate_selected_overview_item();
+            }
+            KeyAction::CloseSelected => {
+                let _ = self.close_selected_in_overlay();
+            }
+            _ => {}
         }
     }
 
@@ -2088,34 +2037,56 @@ impl AppState {
                 self.pending_activate = Some((target_win.info, fallback_ws));
             }
             OverlayViewMode::AppGrid => {
-                let in_hidden = ov.viewing_hidden_folder;
+                let open_kind = ov
+                    .open_folder
+                    .as_ref()
+                    .map(|f| (f.kind.clone(), f.selected_index));
                 let sel_idx = ov.selected_index;
-                if in_hidden {
-                    let list = ov.hidden_app_entries(&self.apps);
-                    if list.is_empty() {
-                        return;
-                    }
-                    let sel = sel_idx.min(list.len() - 1);
-                    let app = list[sel].1.clone();
-                    self.activate_or_launch_app(&app, false);
-                } else {
-                    let list = ov.visible_apps(&self.apps);
-                    let has_hidden = !ov.hidden_app_entries(&self.apps).is_empty();
-                    if has_hidden && sel_idx >= list.len() {
-                        if let ActiveMode::Overview(ov_mut) = &mut self.active_mode {
-                            ov_mut.viewing_hidden_folder = true;
-                            ov_mut.selected_index = 0;
-                            ov_mut.scroll_y = 0.0;
+                match open_kind {
+                    Some((OpenFolderKind::Hidden, f_sel)) => {
+                        let list = ov.hidden_app_entries(&self.apps);
+                        if list.is_empty() {
+                            return;
                         }
-                        self.needs_redraw = true;
-                        return;
+                        let app = list[f_sel.min(list.len() - 1)].1.clone();
+                        self.activate_or_launch_app(&app, false);
                     }
-                    if list.is_empty() {
-                        return;
+                    Some((OpenFolderKind::User(fid), f_sel)) => {
+                        let list = ov.folder_app_entries(&fid, &self.apps);
+                        if list.is_empty() {
+                            return;
+                        }
+                        let app = list[f_sel.min(list.len() - 1)].1.clone();
+                        self.activate_or_launch_app(&app, false);
                     }
-                    let sel = sel_idx.min(list.len() - 1);
-                    let app = list[sel].1.clone();
-                    self.activate_or_launch_app(&app, false);
+                    None => {
+                        let items = ov.root_app_grid_entries(&self.apps);
+                        if items.is_empty() {
+                            return;
+                        }
+                        let chosen = items[sel_idx.min(items.len() - 1)].clone();
+                        match chosen {
+                            RootGridItem::Folder(fi) => {
+                                if let Some(fid) = ov.app_folders.get(fi).map(|f| f.id.clone()) {
+                                    if let ActiveMode::Overview(ov_mut) = &mut self.active_mode {
+                                        ov_mut.open_user_folder(fid, false);
+                                    }
+                                    self.needs_redraw = true;
+                                }
+                            }
+                            RootGridItem::HiddenFolder => {
+                                if let ActiveMode::Overview(ov_mut) = &mut self.active_mode {
+                                    ov_mut.open_hidden_folder();
+                                }
+                                self.needs_redraw = true;
+                            }
+                            RootGridItem::App(idx) => {
+                                if let Some(app) = self.apps.apps().get(idx).cloned() {
+                                    self.activate_or_launch_app(&app, false);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2144,9 +2115,6 @@ impl AppState {
     }
 
     fn handle_pointer_click(&mut self, button: u32, pressed: bool, qh: &QueueHandle<Self>) {
-        if pressed && self.pointer_surface == PointerSurface::Overlay {
-            self.collapse_ai_prompt_if_unfocused();
-        }
         const BTN_LEFT: u32 = 272;
         const BTN_RIGHT: u32 = 273;
 
@@ -2177,9 +2145,28 @@ impl AppState {
                         if let Some(app) = self.apps.apps().get(idx).cloned() {
                             let is_hidden = ov.is_app_hidden(&app.desktop_id);
                             ov.dock.close_context_menu();
-                            ov.open_app_menu(app.desktop_id, is_hidden, px, py);
+                            ov.open_app_menu(app.desktop_id, is_hidden, None, px, py);
                             self.needs_redraw = true;
                         }
+                    }
+                    HitTarget::FolderAppTile(fid, idx) => {
+                        if let Some(app) = self.apps.apps().get(idx).cloned() {
+                            ov.dock.close_context_menu();
+                            ov.open_app_menu(app.desktop_id, false, Some(fid), px, py);
+                            self.needs_redraw = true;
+                        }
+                    }
+                    HitTarget::HiddenAppTile(idx) => {
+                        if let Some(app) = self.apps.apps().get(idx).cloned() {
+                            ov.dock.close_context_menu();
+                            ov.open_app_menu(app.desktop_id, true, None, px, py);
+                            self.needs_redraw = true;
+                        }
+                    }
+                    HitTarget::AppFolder(fid) => {
+                        ov.dock.close_context_menu();
+                        ov.open_folder_menu(fid, px, py);
+                        self.needs_redraw = true;
                     }
                     _ => {
                         let c1 = ov.dock.close_context_menu();
@@ -2222,15 +2209,13 @@ impl AppState {
             }
             ActiveMode::Settings(st) => {
                 if pressed {
-                    match st.hit_test(px, py) {
+                    let hit = st.hit_test(px, py);
+                    match hit {
                         Some(SettingsHit::Close) | Some(SettingsHit::Done) => {
                             self.close_overlay();
                         }
                         Some(SettingsHit::Tab(tab)) => {
                             st.set_tab(tab);
-                            if st.tab == SettingsTab::Assistant {
-                                st.ensure_opencode_loaded(&self.config);
-                            }
                             self.needs_redraw = true;
                         }
                         Some(SettingsHit::Language(code)) => {
@@ -2272,16 +2257,14 @@ impl AppState {
                         }
                         Some(SettingsHit::WpeLaunchSteamUi) => {
                             match crate::wallpaper_engine::launch_steam_wpe_ui() {
-                                Ok(()) => st.set_status(
-                                    crate::i18n::tr(
-                                        "Wallpaper Engine запущен",
-                                        "Wallpaper Engine launched",
-                                    ),
-                                    false,
-                                ),
-                                Err(e) => st.set_status(e, true),
+                                Ok(()) => {
+                                    self.close_overlay();
+                                }
+                                Err(e) => {
+                                    st.set_status(e, true);
+                                    self.needs_redraw = true;
+                                }
                             }
-                            self.needs_redraw = true;
                         }
                         Some(SettingsHit::WpeSyncNow) => {
                             let res = self.sync_from_steam_wpe_now();
@@ -2313,114 +2296,6 @@ impl AppState {
                             }
                             self.needs_redraw = true;
                         }
-                        Some(SettingsHit::AiModelDropdown) => {
-                            st.wake_field_focused = false;
-                            st.wake_field_all_selected = false;
-                            st.model_dropdown_open = !st.model_dropdown_open;
-                            st.model_dropdown_scroll_y = 0.0;
-                            if st.model_dropdown_open
-                                && !st.opencode_models_loading
-                                && st.opencode_models.is_empty()
-                            {
-                                st.start_opencode_fetch(&self.config);
-                            }
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiSelectModel(model_id)) => {
-                            st.wake_field_focused = false;
-                            st.wake_field_all_selected = false;
-                            self.config.ai.model = model_id;
-                            let _ = self.config.save();
-                            st.model_dropdown_open = false;
-                            st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiWakeWordsField) => {
-                            st.model_dropdown_open = false;
-                            if !st.wake_field_focused {
-                                st.wake_words_draft = self.config.ai.wake_words.join(", ");
-                            }
-                            st.wake_field_focused = true;
-                            st.wake_field_all_selected = false;
-                            st.caret_visible = true;
-                            self.last_caret_toggle = Instant::now();
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiToggle(id)) => {
-                            st.model_dropdown_open = false;
-                            st.wake_field_focused = false;
-                            st.wake_field_all_selected = false;
-                            match id.as_str() {
-                                "computer_use_enabled" => {
-                                    self.config.ai.computer_use_enabled =
-                                        !self.config.ai.computer_use_enabled;
-                                }
-                                "restore_cursor" => {
-                                    self.config.ai.restore_cursor = !self.config.ai.restore_cursor;
-                                }
-                                "voice_enabled" => {
-                                    self.config.ai.voice_enabled = !self.config.ai.voice_enabled;
-                                    if self.config.ai.voice_enabled {
-                                        self.ai.start_voice(self.config.ai.clone());
-                                    } else {
-                                        self.ai.stop_voice();
-                                    }
-                                    self.ai_overlay_dirty = true;
-                                }
-                                "wake_word_enabled" => {
-                                    self.config.ai.wake_word_enabled =
-                                        !self.config.ai.wake_word_enabled;
-                                }
-                                _ => {}
-                            }
-                            let _ = self.config.save();
-                            st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiOpenPrompt) => {
-                            self.close_overlay();
-                            self.ai.hud.prompt_open = true;
-                            self.ai.hud.prompt_keyboard_focused = true;
-                            self.ai_overlay_dirty = true;
-                        }
-                        Some(SettingsHit::AiOpenOpenCode) => {
-                            match crate::ai::opencode::launch_opencode_tui(&self.config.ai) {
-                                Ok(()) => st.set_status(
-                                    crate::i18n::tr("OpenCode запущен", "OpenCode launched"),
-                                    false,
-                                ),
-                                Err(e) => st.set_status(e, true),
-                            }
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiResetChat) => {
-                            self.ai.clear_history();
-                            self.ai_overlay_dirty = true;
-                            st.set_status(
-                                crate::i18n::tr("Диалог сброшен", "Conversation reset"),
-                                false,
-                            );
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiInstallGigaAm) => {
-                            std::thread::spawn(|| {
-                                let _ = crate::ai::voice::install_gigaam_v4();
-                            });
-                            st.set_status(
-                                crate::i18n::tr(
-                                    "Установка GigaAM v4 + VAD запущена в фоне…",
-                                    "Installing GigaAM v4 + VAD in background…",
-                                ),
-                                false,
-                            );
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiClearScreen) => {
-                            self.ai.hud.clear_visuals();
-                            self.ai_overlay_dirty = true;
-                            st.set_status(crate::i18n::tr("Экран очищен", "Cleared"), false);
-                            self.needs_redraw = true;
-                        }
                         Some(SettingsHit::ResetDefaults) => match st.tab {
                             SettingsTab::General => self.reset_general_to_default(),
                             SettingsTab::Shortcuts => self.reset_shortcuts_to_default(),
@@ -2439,30 +2314,8 @@ impl AppState {
                                 );
                                 self.needs_redraw = true;
                             }
-                            SettingsTab::Assistant => {
-                                self.ai.stop_agent();
-                                self.ai.stop_voice();
-                                self.config.ai = crate::config::AiConfig::default();
-                                st.model_dropdown_open = false;
-                                st.wake_field_focused = false;
-                                st.wake_field_all_selected = false;
-                                st.wake_words_draft.clear();
-                                let _ = self.config.save();
-                                st.set_status(
-                                    crate::i18n::tr("Сброшено по умолчанию", "Reset to defaults"),
-                                    false,
-                                );
-                                self.needs_redraw = true;
-                            }
                         },
-                        None => {
-                            if st.model_dropdown_open || st.wake_field_focused {
-                                st.model_dropdown_open = false;
-                                st.wake_field_focused = false;
-                                st.wake_field_all_selected = false;
-                                self.needs_redraw = true;
-                            }
-                        }
+                        None => {}
                     }
                 }
             }
@@ -2607,6 +2460,51 @@ impl AppState {
                         }
                         return;
                     }
+                    if let Some(drag) = ov.drag_app.take() {
+                        if drag.active {
+                            if let Some(fid) = drag.from_folder_id {
+                                let outside = ov
+                                    .open_folder
+                                    .as_ref()
+                                    .and_then(|f| f.popup_rect)
+                                    .map(|r| !r.contains(px, py))
+                                    .unwrap_or(false);
+                                if outside {
+                                    self.config.remove_app_from_folder(&fid, &drag.desktop_id);
+                                    ov.app_folders = self.config.app_folders.clone();
+                                    if ov.folder_app_entries(&fid, &self.apps).is_empty() {
+                                        ov.close_open_folder();
+                                    }
+                                }
+                            } else if let Some(drop_target) =
+                                ov.hit_test_app_drop_target(px, py, &drag.desktop_id, &self.apps)
+                            {
+                                match drop_target {
+                                    HitTarget::AppFolder(fid) => {
+                                        self.config.add_app_to_folder(&fid, &drag.desktop_id);
+                                        ov.app_folders = self.config.app_folders.clone();
+                                    }
+                                    HitTarget::AppTile(target_idx) => {
+                                        if let Some(target_app) =
+                                            self.apps.apps().get(target_idx).cloned()
+                                        {
+                                            let fid = self.config.create_app_folder(
+                                                crate::i18n::tr("Новая папка", "New Folder"),
+                                                vec![target_app.desktop_id, drag.desktop_id],
+                                            );
+                                            ov.app_folders = self.config.app_folders.clone();
+                                            ov.open_user_folder(fid, true);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.needs_redraw = true;
+                        } else if let Some(app) = self.apps.apps().get(drag.app_idx).cloned() {
+                            self.activate_or_launch_app(&app, false);
+                        }
+                        return;
+                    }
                     if let Some(drag) = ov.drag_window.take() {
                         if drag.active {
                             if let Some(target_ws_idx) = ov.hit_test_workspace(px, py) {
@@ -2646,21 +2544,100 @@ impl AppState {
                     target,
                     HitTarget::AppMenuPin(_)
                         | HitTarget::AppMenuNewWindow(_)
+                        | HitTarget::AppMenuRemoveFromFolder(_, _)
                         | HitTarget::AppMenuToggleHide(_)
+                        | HitTarget::FolderMenuOpen(_)
+                        | HitTarget::FolderMenuRename(_)
+                        | HitTarget::FolderMenuDelete(_)
                 ) {
                     ov.close_app_menu();
                 }
                 match target {
                     HitTarget::HiddenFolder => {
-                        ov.viewing_hidden_folder = true;
-                        ov.selected_index = 0;
-                        ov.scroll_y = 0.0;
+                        ov.open_hidden_folder();
                         self.needs_redraw = true;
                     }
-                    HitTarget::HiddenBack => {
-                        ov.viewing_hidden_folder = false;
-                        ov.selected_index = 0;
-                        ov.scroll_y = 0.0;
+                    HitTarget::AppFolder(fid) => {
+                        ov.open_user_folder(fid, false);
+                        self.needs_redraw = true;
+                    }
+                    HitTarget::FolderRenameStart => {
+                        if let Some(ref mut f) = ov.open_folder {
+                            if let OpenFolderKind::User(fid) = &f.kind {
+                                f.rename_draft = ov
+                                    .app_folders
+                                    .iter()
+                                    .find(|fl| &fl.id == fid)
+                                    .map(|fl| fl.name.clone())
+                                    .unwrap_or_default();
+                                f.renaming = true;
+                                f.rename_all_selected = true;
+                                ov.caret_visible = true;
+                                self.last_caret_toggle = Instant::now();
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                    HitTarget::FolderRenameConfirm => {
+                        if let Some(ref mut f) = ov.open_folder {
+                            if let OpenFolderKind::User(fid) = &f.kind {
+                                self.config.rename_app_folder(fid, &f.rename_draft);
+                                ov.app_folders = self.config.app_folders.clone();
+                            }
+                            f.renaming = false;
+                            f.rename_all_selected = false;
+                        }
+                        self.needs_redraw = true;
+                    }
+                    HitTarget::FolderClose | HitTarget::FolderBackdrop => {
+                        if let Some(ref f) = ov.open_folder {
+                            if f.renaming {
+                                if let OpenFolderKind::User(fid) = &f.kind {
+                                    self.config.rename_app_folder(fid, &f.rename_draft);
+                                    ov.app_folders = self.config.app_folders.clone();
+                                }
+                            }
+                        }
+                        ov.close_open_folder();
+                        self.needs_redraw = true;
+                    }
+                    HitTarget::FolderPopup => {
+                        if let Some(ref mut f) = ov.open_folder {
+                            if f.renaming {
+                                if let OpenFolderKind::User(fid) = &f.kind {
+                                    self.config.rename_app_folder(fid, &f.rename_draft);
+                                    ov.app_folders = self.config.app_folders.clone();
+                                }
+                                f.renaming = false;
+                                f.rename_all_selected = false;
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                    HitTarget::AppMenuRemoveFromFolder(did, fid) => {
+                        self.config.remove_app_from_folder(&fid, &did);
+                        ov.app_folders = self.config.app_folders.clone();
+                        ov.close_app_menu();
+                        if ov.folder_app_entries(&fid, &self.apps).is_empty() {
+                            ov.close_open_folder();
+                        }
+                        self.needs_redraw = true;
+                    }
+                    HitTarget::FolderMenuOpen(fid) => {
+                        ov.close_app_menu();
+                        ov.open_user_folder(fid, false);
+                        self.needs_redraw = true;
+                    }
+                    HitTarget::FolderMenuRename(fid) => {
+                        ov.close_app_menu();
+                        ov.open_user_folder(fid, true);
+                        self.needs_redraw = true;
+                    }
+                    HitTarget::FolderMenuDelete(fid) => {
+                        self.config.delete_app_folder(&fid);
+                        ov.app_folders = self.config.app_folders.clone();
+                        ov.close_app_menu();
+                        ov.close_open_folder();
                         self.needs_redraw = true;
                     }
                     HitTarget::AppMenuPin(did) => {
@@ -2713,6 +2690,34 @@ impl AppState {
                         }
                     }
                     HitTarget::AppTile(idx) => {
+                        if let Some(app) = self.apps.apps().get(idx) {
+                            ov.drag_app = Some(crate::ui::overview::DraggedApp {
+                                desktop_id: app.desktop_id.clone(),
+                                app_idx: idx,
+                                from_folder_id: None,
+                                start_x: px,
+                                start_y: py,
+                                cur_x: px,
+                                cur_y: py,
+                                active: false,
+                            });
+                        }
+                    }
+                    HitTarget::FolderAppTile(fid, idx) => {
+                        if let Some(app) = self.apps.apps().get(idx) {
+                            ov.drag_app = Some(crate::ui::overview::DraggedApp {
+                                desktop_id: app.desktop_id.clone(),
+                                app_idx: idx,
+                                from_folder_id: Some(fid),
+                                start_x: px,
+                                start_y: py,
+                                cur_x: px,
+                                cur_y: py,
+                                active: false,
+                            });
+                        }
+                    }
+                    HitTarget::HiddenAppTile(idx) => {
                         if let Some(app) = self.apps.apps().get(idx).cloned() {
                             self.activate_or_launch_app(&app, false);
                         }
@@ -2753,7 +2758,7 @@ impl AppState {
                                     OverlayViewMode::Overview => OverlayViewMode::AppGrid,
                                     OverlayViewMode::AppGrid => OverlayViewMode::Overview,
                                 };
-                                ov.viewing_hidden_folder = false;
+                                ov.close_open_folder();
                                 ov.search_query.clear();
                                 ov.selected_index = 0;
                                 ov.scroll_y = 0.0;
@@ -2801,12 +2806,7 @@ impl AppState {
                     HitTarget::Background => {
                         let c1 = ov.dock.close_context_menu();
                         let c2 = ov.close_app_menu();
-                        if c1 || c2 {
-                            self.needs_redraw = true;
-                        } else if ov.viewing_hidden_folder {
-                            ov.viewing_hidden_folder = false;
-                            ov.selected_index = 0;
-                            ov.scroll_y = 0.0;
+                        if c1 || c2 || ov.close_open_folder() {
                             self.needs_redraw = true;
                         } else {
                             self.close_overlay();
@@ -3159,7 +3159,9 @@ impl AppState {
                     self.close_overlay();
                 }
                 self.hide_snap_preview();
-                let _ = eq.roundtrip(self);
+                if was_open {
+                    let _ = eq.roundtrip(self);
+                }
                 let Some(pm) = self.capture_active_output(qh, eq, 650) else {
                     return IpcResponse::err("failed to capture output");
                 };
@@ -3175,6 +3177,8 @@ impl AppState {
                 let was_open = !matches!(self.active_mode, ActiveMode::None);
                 if was_open {
                     self.close_overlay();
+                }
+                if was_open {
                     let _ = eq.roundtrip(self);
                 }
                 let Some(pm) = self.capture_active_output(qh, eq, 650) else {
@@ -3202,97 +3206,10 @@ impl AppState {
                 self.wallpaper_cache.set_wpe_bg(hint);
                 self.wallpaper_cache.invalidate();
                 self.reusable_overview_bg = None;
-                self.apply_wpe_config_now();
-                IpcResponse::ok_msg("wallpaper reloaded")
-            }
-            IpcCommand::AiToggle => {
-                self.toggle_ai_prompt();
-                self.sync_ai_surfaces(qh, eq);
-                IpcResponse::ok_data(json!({ "prompt_open": self.ai.hud.prompt_open }))
-            }
-            IpcCommand::AiAsk { prompt } => {
-                self.ai.hud.prompt_open = true;
-                self.ai.hud.prompt_keyboard_focused = false;
-                self.ai.start_task(self.config.ai.clone(), prompt);
-                self.ai_overlay_dirty = true;
-                self.sync_ai_surfaces(qh, eq);
-                IpcResponse::ok_data(json!({ "busy": self.ai.hud.busy }))
-            }
-            IpcCommand::AiStop => {
-                self.ai.stop_agent();
-                self.ai_overlay_dirty = true;
-                self.sync_ai_surfaces(qh, eq);
-                IpcResponse::ok_msg("ai stopped")
-            }
-            IpcCommand::AiClear => {
-                self.ai.hud.clear_visuals();
-                self.ai_overlay_dirty = true;
-                self.sync_ai_surfaces(qh, eq);
-                IpcResponse::ok_msg("ai overlay cleared")
-            }
-            IpcCommand::AiReset => {
-                self.ai.clear_history();
-                self.ai_overlay_dirty = true;
-                self.sync_ai_surfaces(qh, eq);
-                IpcResponse::ok_msg("ai history cleared")
-            }
-            IpcCommand::AiListen { mode } => {
-                match mode.to_ascii_lowercase().as_str() {
-                    "on" | "start" => self.ai.start_voice(self.config.ai.clone()),
-                    "off" | "stop" => self.ai.stop_voice(),
-                    _ => {
-                        if self.ai.is_voice_running() {
-                            self.ai.stop_voice();
-                        } else {
-                            self.ai.start_voice(self.config.ai.clone());
-                        }
-                    }
-                }
-                self.ai_overlay_dirty = true;
-                self.sync_ai_surfaces(qh, eq);
-                IpcResponse::ok_data(json!({ "listening": self.ai.is_voice_running() }))
-            }
-            IpcCommand::AiAnnotate { json } => {
-                match crate::ai::annotations::parse_annotations_json(&json) {
-                    Ok(items) => {
-                        let count = items.len();
-                        self.ai.hud.annotations.extend(items);
-                        self.ai_overlay_dirty = true;
-                        self.sync_ai_surfaces(qh, eq);
-                        IpcResponse::ok_data(
-                            json!({ "added": count, "total": self.ai.hud.annotations.len() }),
-                        )
-                    }
+                match self.apply_wpe_config_now() {
+                    Ok(()) => IpcResponse::ok_msg("wallpaper reloaded"),
                     Err(e) => IpcResponse::err(e),
                 }
-            }
-            IpcCommand::AiTool { name, args } => self.exec_ai_tool(&name, &args, qh, eq),
-            IpcCommand::AiStatus => {
-                let virtual_input = match (self.vp_mgr.is_some(), self.vk_mgr.is_some()) {
-                    (true, true) => "wlr-virtual-input",
-                    (true, false) => "wlr-virtual-pointer",
-                    (false, true) => "zwp-virtual-keyboard",
-                    (false, false) => self.virtual_input.backend_name(),
-                };
-                let oc_ver = crate::ai::opencode::opencode_version(&self.config.ai.opencode_bin);
-                let effective_model =
-                    crate::ai::opencode::valid_opencode_model_arg(&self.config.ai.model);
-                IpcResponse::ok_data(json!({
-                    "opencode_installed": oc_ver.is_some(),
-                    "opencode_version": oc_ver,
-                    "session_id": self.ai.hud.session_id,
-                    "model": self.config.ai.model,
-                    "effective_model": effective_model,
-                    "busy": self.ai.hud.busy,
-                    "prompt_open": self.ai.hud.prompt_open,
-                    "listening": self.ai.is_voice_running(),
-                    "annotations": self.ai.hud.annotations.len(),
-                    "virtual_input": virtual_input,
-                    "gigaam_installed": crate::ai::voice::is_gigaam_installed(),
-                    "gigaam_vad_installed": crate::ai::voice::is_gigaam_vad_installed(),
-                    "openwakeword_installed": crate::ai::voice::is_openwakeword_installed(),
-                    "onnxruntime_installed": crate::ai::voice::is_onnxruntime_installed(),
-                }))
             }
             IpcCommand::Status => {
                 let win_count = self.current_windows().len();
@@ -3311,8 +3228,6 @@ impl AppState {
                         "ext_data_control": self.ext_data_mgr.is_some(),
                         "wlr_data_control": self.wlr_data_mgr.is_some(),
                         "ext_foreign_toplevel_list": self.ext_toplevel_list.is_some(),
-                        "virtual_pointer": self.vp_mgr.is_some(),
-                        "virtual_keyboard": self.vk_mgr.is_some(),
                     }
                 }))
             }
@@ -3391,12 +3306,14 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     if state.config.wallpaper_engine.enabled && !state.config.wallpaper_engine.bg.is_empty() {
         let wpe_bg = state.config.wallpaper_engine.bg.clone();
         state.wallpaper_cache.set_wpe_bg(Some(wpe_bg));
-        if crate::wallpaper_engine::detect_running_bg(None).is_none() {
-            state.apply_wpe_config_now();
+        if !crate::wallpaper_engine::is_running() {
+            let _ = state.apply_wpe_config_now();
         }
-    }
-    if state.config.ai.voice_enabled {
-        state.ai.start_voice(state.config.ai.clone());
+    } else if state.config.wallpaper_engine.sync_steam_ui
+        && state.wpe_steam_config_path.is_some()
+        && !crate::wallpaper_engine::is_running()
+    {
+        let _ = state.sync_from_steam_wpe_now();
     }
 
     // Prewarm wallpaper derivatives and app icons on a background thread.
@@ -3466,33 +3383,13 @@ fn event_loop(
             state.activate_window_info(&win, &fallback_ws);
         }
 
-        // Blink text carets gently for Overview search or AI bar
+        // Blink text caret gently for Overview search
         if let ActiveMode::Overview(ov) = &mut state.active_mode {
             if state.last_caret_toggle.elapsed() >= Duration::from_millis(530) {
                 ov.caret_visible = !ov.caret_visible;
                 state.last_caret_toggle = Instant::now();
                 state.needs_redraw = true;
             }
-        } else if let ActiveMode::Settings(st) = &mut state.active_mode {
-            if st.poll_opencode_fetch() {
-                state.needs_redraw = true;
-            }
-            if st.wake_field_focused
-                && state.last_caret_toggle.elapsed() >= Duration::from_millis(530)
-            {
-                st.caret_visible = !st.caret_visible;
-                state.last_caret_toggle = Instant::now();
-                state.needs_redraw = true;
-            }
-        }
-        if state.ai.hud.prompt_open
-            && state.ai.hud.prompt_keyboard_focused
-            && !state.ai.hud.busy
-            && state.last_caret_toggle.elapsed() >= Duration::from_millis(530)
-        {
-            state.ai.hud.caret_visible = !state.ai.hud.caret_visible;
-            state.last_caret_toggle = Instant::now();
-            state.ai_overlay_dirty = true;
         }
 
         // Close if compositor forcefully closed the layer surface
@@ -3505,11 +3402,9 @@ fn event_loop(
             state.close_overlay();
         }
 
-        // Drain Hyprland socket2 events (if connected) & AI/Voice events
+        // Drain Hyprland socket2 events (if connected) & check Wallpaper Engine sync
         state.poll_hypr_events();
-        state.drain_ai_events(qh, eq);
         state.check_wpe_steam_sync();
-        state.sync_ai_surfaces(qh, eq);
 
         // Collect background prewarm results non-blockingly when ready
         if let Some(rx) = state.prewarm_rx.take() {
@@ -3634,29 +3529,13 @@ fn event_loop(
             let d = rep.saturating_duration_since(Instant::now());
             bump(d.as_millis() as i64);
         }
-        let settings_opencode_loading = matches!(
-            &state.active_mode,
-            ActiveMode::Settings(st) if st.is_opencode_loading()
-        );
-        let settings_field_focused = matches!(
-            &state.active_mode,
-            ActiveMode::Settings(st) if st.wake_field_focused
-        );
-        let ai_prompt_typing =
-            state.ai.hud.prompt_open && state.ai.hud.prompt_keyboard_focused && !state.ai.hud.busy;
-        if matches!(state.active_mode, ActiveMode::Overview(_))
-            || settings_field_focused
-            || ai_prompt_typing
-        {
+        if matches!(state.active_mode, ActiveMode::Overview(_)) {
             let next_caret =
                 Duration::from_millis(530).saturating_sub(state.last_caret_toggle.elapsed());
             bump(next_caret.as_millis() as i64);
         }
-        if settings_opencode_loading {
-            bump(40);
-        }
-        if state.config.wallpaper_engine.sync_steam_ui && state.wpe_steam_config_path.is_some() {
-            bump(1000);
+        if state.config.wallpaper_engine.sync_steam_ui {
+            bump(1500);
         }
         if state.anim_start.is_some() || state.ws_anim_start.is_some() {
             bump(8);
@@ -3681,43 +3560,37 @@ fn event_loop(
         }
 
         let ipc_fd = unsafe { BorrowedFd::borrow_raw(listener.as_raw_fd()) };
-        let ai_fd = unsafe { BorrowedFd::borrow_raw(state.ai.wakeup_raw_fd()) };
         if let Some(guard) = eq.prepare_read() {
             let wl_fd = guard.connection_fd();
             let ts = timeout_ms.map(|ms| rustix::event::Timespec {
                 tv_sec: ms / 1000,
                 tv_nsec: (ms % 1000) * 1_000_000,
             });
-            let (wl_ready, ipc_ready, ai_ready, hypr_ready) =
-                if let Some(hstream) = &state.hypr_events {
-                    let hfd = unsafe { BorrowedFd::borrow_raw(hstream.as_raw_fd()) };
-                    let mut fds = [
-                        PollFd::new(&wl_fd, PollFlags::IN),
-                        PollFd::new(&ipc_fd, PollFlags::IN),
-                        PollFd::new(&ai_fd, PollFlags::IN),
-                        PollFd::new(&hfd, PollFlags::IN),
-                    ];
-                    let _ = poll(&mut fds, ts.as_ref());
-                    (
-                        fds[0].revents().contains(PollFlags::IN),
-                        fds[1].revents().contains(PollFlags::IN),
-                        fds[2].revents().contains(PollFlags::IN),
-                        fds[3].revents().contains(PollFlags::IN),
-                    )
-                } else {
-                    let mut fds = [
-                        PollFd::new(&wl_fd, PollFlags::IN),
-                        PollFd::new(&ipc_fd, PollFlags::IN),
-                        PollFd::new(&ai_fd, PollFlags::IN),
-                    ];
-                    let _ = poll(&mut fds, ts.as_ref());
-                    (
-                        fds[0].revents().contains(PollFlags::IN),
-                        fds[1].revents().contains(PollFlags::IN),
-                        fds[2].revents().contains(PollFlags::IN),
-                        false,
-                    )
-                };
+            let (wl_ready, ipc_ready, hypr_ready) = if let Some(hstream) = &state.hypr_events {
+                let hfd = unsafe { BorrowedFd::borrow_raw(hstream.as_raw_fd()) };
+                let mut fds = [
+                    PollFd::new(&wl_fd, PollFlags::IN),
+                    PollFd::new(&ipc_fd, PollFlags::IN),
+                    PollFd::new(&hfd, PollFlags::IN),
+                ];
+                let _ = poll(&mut fds, ts.as_ref());
+                (
+                    fds[0].revents().contains(PollFlags::IN),
+                    fds[1].revents().contains(PollFlags::IN),
+                    fds[2].revents().contains(PollFlags::IN),
+                )
+            } else {
+                let mut fds = [
+                    PollFd::new(&wl_fd, PollFlags::IN),
+                    PollFd::new(&ipc_fd, PollFlags::IN),
+                ];
+                let _ = poll(&mut fds, ts.as_ref());
+                (
+                    fds[0].revents().contains(PollFlags::IN),
+                    fds[1].revents().contains(PollFlags::IN),
+                    false,
+                )
+            };
             if wl_ready {
                 let _ = guard.read();
             } else {
@@ -3725,9 +3598,6 @@ fn event_loop(
             }
             if hypr_ready {
                 state.poll_hypr_events();
-            }
-            if ai_ready {
-                state.drain_ai_events(qh, eq);
             }
             if ipc_ready {
                 accept_ipc_requests(listener, state, qh, eq);

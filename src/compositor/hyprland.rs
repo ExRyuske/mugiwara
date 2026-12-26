@@ -82,7 +82,11 @@ struct HyprClient {
     #[serde(default)]
     floating: bool,
     #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
     fullscreen: i64,
+    #[serde(default, rename = "allowedOverFullscreen")]
+    allowed_over_fullscreen: bool,
     #[serde(default)]
     pid: i32,
     #[serde(default)]
@@ -219,9 +223,95 @@ impl HyprlandBackend {
             .map(|m| (m.id, m.name))
             .collect()
     }
+
+    fn clients_raw(&self) -> Vec<HyprClient> {
+        let Ok(raw) = self.hypr_cmd("j/clients") else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<HyprClient>>(&raw).unwrap_or_default()
+    }
+}
+
+/// Returns client addresses (in reverse stack order so relative z-order is preserved)
+/// that should be lowered behind the fullscreen target window.
+fn select_windows_over_fullscreen(clients: &[HyprClient], fs_window_id: &str) -> Vec<String> {
+    let Some(target) = clients
+        .iter()
+        .find(|c| c.address.eq_ignore_ascii_case(fs_window_id) && c.fullscreen != 0)
+    else {
+        return Vec::new();
+    };
+    let target_ws_id = target.workspace.as_ref().and_then(|w| w.id);
+    let target_ws_name = target
+        .workspace
+        .as_ref()
+        .map(|w| w.name.as_str())
+        .unwrap_or("");
+    let target_mon = target.monitor;
+
+    let mut out = Vec::new();
+    for c in clients.iter().rev() {
+        if !c.mapped || c.hidden || c.address.is_empty() {
+            continue;
+        }
+        if c.address.eq_ignore_ascii_case(fs_window_id) {
+            continue;
+        }
+        if c.fullscreen != 0 || c.pinned {
+            continue;
+        }
+        if !(c.floating || c.allowed_over_fullscreen) {
+            continue;
+        }
+        let same_ws = match (target_ws_id, c.workspace.as_ref().and_then(|w| w.id)) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                let c_name = c.workspace.as_ref().map(|w| w.name.as_str()).unwrap_or("");
+                if !target_ws_name.is_empty() && !c_name.is_empty() {
+                    target_ws_name == c_name
+                } else {
+                    c.monitor == target_mon
+                }
+            }
+        };
+        if same_ws {
+            out.push(c.address.clone());
+        }
+    }
+    out
 }
 
 impl HyprlandBackend {
+    fn lower_windows_over_fullscreen_in(&self, clients: &[HyprClient], fs_window_id: &str) {
+        let to_lower = select_windows_over_fullscreen(clients, fs_window_id);
+        if to_lower.is_empty() {
+            return;
+        }
+        if self.lua_mode.get() != Some(false) {
+            let lua = to_lower
+                .iter()
+                .map(|addr| {
+                    let esc = escape_lua_single(addr);
+                    format!("hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'bottom', window = 'address:{esc}' }}))")
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let first = escape_lua_single(&to_lower[0]);
+            if self
+                .exec_lua_or_legacy(
+                    &lua,
+                    &format!("dispatch alterzorder bottom,address:{first}"),
+                )
+                .is_ok()
+            {
+                return;
+            }
+        }
+        for addr in to_lower {
+            let _ = self.hypr_cmd(&format!("dispatch alterzorder bottom,address:{addr}"));
+        }
+    }
+
     fn has_hyprbars_loaded(&self) -> bool {
         if let Ok(raw) = self.hypr_cmd("j/plugins") {
             if raw.to_ascii_lowercase().contains("hyprbars") {
@@ -413,6 +503,16 @@ impl CompositorBackend for HyprlandBackend {
 
     fn focus_window(&self, id: &str) -> Result<(), String> {
         let esc = escape_lua_single(id);
+        let clients = self.clients_raw();
+        let is_fs = clients
+            .iter()
+            .any(|c| c.address.eq_ignore_ascii_case(id) && c.fullscreen != 0);
+        if is_fs {
+            self.lower_windows_over_fullscreen_in(&clients, id);
+            let lua = format!("hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }}))");
+            let legacy = format!("dispatch focuswindow address:{id}");
+            return self.exec_lua_or_legacy(&lua, &legacy);
+        }
         let lua = format!(
             "hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'top', window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.bring_to_top())"
         );
@@ -423,6 +523,11 @@ impl CompositorBackend for HyprlandBackend {
             let _ = self.hypr_cmd("dispatch bringactivetotop");
         }
         Ok(())
+    }
+
+    fn lower_windows_over_fullscreen(&self, fs_window_id: &str) {
+        let clients = self.clients_raw();
+        self.lower_windows_over_fullscreen_in(&clients, fs_window_id);
     }
 
     fn close_window(&self, id: &str) -> Result<(), String> {
@@ -545,4 +650,26 @@ impl CompositorBackend for HyprlandBackend {
 
 fn escape_lua_single(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_floating_windows_over_fullscreen_in_reverse_order() {
+        let raw = r#"[
+            {"address":"0xfs","mapped":true,"hidden":false,"floating":true,"pinned":false,"fullscreen":2,"allowedOverFullscreen":true,"monitor":0,"workspace":{"id":1,"name":"1"}},
+            {"address":"0xbot","mapped":true,"hidden":false,"floating":true,"pinned":false,"fullscreen":0,"allowedOverFullscreen":false,"monitor":0,"workspace":{"id":1,"name":"1"}},
+            {"address":"0xtop","mapped":true,"hidden":false,"floating":false,"pinned":false,"fullscreen":0,"allowedOverFullscreen":true,"monitor":0,"workspace":{"id":1,"name":"1"}},
+            {"address":"0xpin","mapped":true,"hidden":false,"floating":true,"pinned":true,"fullscreen":0,"allowedOverFullscreen":true,"monitor":0,"workspace":{"id":1,"name":"1"}},
+            {"address":"0xws2","mapped":true,"hidden":false,"floating":true,"pinned":false,"fullscreen":0,"allowedOverFullscreen":true,"monitor":0,"workspace":{"id":2,"name":"2"}}
+        ]"#;
+        let clients: Vec<HyprClient> = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            select_windows_over_fullscreen(&clients, "0xFS"),
+            vec!["0xtop".to_string(), "0xbot".to_string()]
+        );
+        assert!(select_windows_over_fullscreen(&clients, "0xbot").is_empty());
+    }
 }

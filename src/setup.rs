@@ -71,7 +71,6 @@ pub fn render_hyprland_lua(bin: &str, floating_mode: bool, config: &Config) -> S
     let sc_sw_prev = ShortcutsConfig::format_hypr_lua(&shortcuts.switcher_prev);
     let sc_app_sw_next = ShortcutsConfig::format_hypr_lua(&shortcuts.app_switcher_next);
     let sc_app_sw_prev = ShortcutsConfig::format_hypr_lua(&shortcuts.app_switcher_prev);
-    let sc_ai = ShortcutsConfig::format_hypr_lua(&shortcuts.ai_assistant);
     let sc_ss = ShortcutsConfig::format_hypr_lua(&shortcuts.screenshot_region);
     let sc_ocr = ShortcutsConfig::format_hypr_lua(&shortcuts.screenshot_ocr);
     let sc_close = ShortcutsConfig::format_hypr_lua(&shortcuts.close_window);
@@ -280,13 +279,11 @@ hl.unbind("SUPER + SHIFT + Tab")
 hl.unbind("ALT + Tab")
 hl.unbind("ALT + SHIFT + Tab")
 hl.unbind("SUPER + Q")
-hl.unbind("SUPER + Space")
 hl.unbind("{sc_overview}")
 hl.unbind("{sc_sw_next}")
 hl.unbind("{sc_sw_prev}")
 hl.unbind("{sc_app_sw_next}")
 hl.unbind("{sc_app_sw_prev}")
-hl.unbind("{sc_ai}")
 hl.unbind("{sc_ss}")
 hl.unbind("{sc_ocr}")
 hl.unbind("{sc_close}")
@@ -299,8 +296,6 @@ hl.bind("{sc_sw_prev}", hl.dsp.exec_cmd(strawhat_bin .. " switcher prev --hold")
 -- Same-app window switcher (SUPER + ~ / code:49 layout-independent)
 hl.bind("{sc_app_sw_next}", hl.dsp.exec_cmd(strawhat_bin .. " switcher next --hold --same-app"))
 hl.bind("{sc_app_sw_prev}", hl.dsp.exec_cmd(strawhat_bin .. " switcher prev --hold --same-app"))
--- SkyDive-style AI Assistant prompt & HUD
-hl.bind("{sc_ai}", hl.dsp.exec_cmd(strawhat_bin .. " ai toggle"))
 -- Close selected window (in Switcher/Overview) or active window
 hl.bind("{sc_close}", hl.dsp.exec_cmd(strawhat_bin .. " window close"))
 
@@ -336,7 +331,7 @@ hl.bind("{sc_ocr}", hl.dsp.exec_cmd(strawhat_bin .. " screenshot ocr"))
 -- Steam Wallpaper Engine UI helper windows float cleanly
 hl.window_rule({{
     name = "strawhat-wpe-ui",
-    match = {{ class = "^(wallpaper32\\.exe|wallpaper64\\.exe|ui32\\.exe)$" }},
+    match = {{ class = "^(steam_app_431960|launcher\\.exe|installer\\.exe|wallpaper32\\.exe|wallpaper64\\.exe|ui32\\.exe|wallpaperui\\.exe)$" }},
     float = true,
 }})
 
@@ -345,12 +340,6 @@ hl.layer_rule({{
     name = "strawhat-overlay",
     match = {{ namespace = "^strawhat-" }},
     no_anim = true,
-}})
-hl.layer_rule({{
-    name = "strawhat-ai",
-    match = {{ namespace = "^strawhat-ai-" }},
-    no_anim = true,
-    blur = false,
 }})
 hl.layer_rule({{
     name = "strawhat-wallpaper",
@@ -379,7 +368,6 @@ pub fn render_hyprland_conf(bin: &str, floating_mode: bool, config: &Config) -> 
     let (sp_m, sp_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.switcher_prev);
     let (an_m, an_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.app_switcher_next);
     let (ap_m, ap_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.app_switcher_prev);
-    let (ai_m, ai_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.ai_assistant);
     let (ss_m, ss_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.screenshot_region);
     let (oc_m, oc_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.screenshot_ocr);
     let (cl_m, cl_k) = ShortcutsConfig::format_hypr_conf(&shortcuts.close_window);
@@ -465,7 +453,6 @@ unbind = SUPER SHIFT, Tab
 unbind = ALT, Tab
 unbind = ALT SHIFT, Tab
 unbind = SUPER, Q
-unbind = SUPER, Space
 
 # 1. Overview; double-tap SUPER -> App Grid
 {ov_bind} = {ov_m}, {ov_k}, exec, $strawhat super
@@ -474,7 +461,6 @@ bind = {sn_m}, {sn_k}, exec, $strawhat switcher next --hold
 bind = {sp_m}, {sp_k}, exec, $strawhat switcher prev --hold
 bind = {an_m}, {an_k}, exec, $strawhat switcher next --hold --same-app
 bind = {ap_m}, {ap_k}, exec, $strawhat switcher prev --hold --same-app
-bind = {ai_m}, {ai_k}, exec, $strawhat ai toggle
 bind = {cl_m}, {cl_k}, exec, $strawhat window close
 
 # 2. KDE-style move/resize (native compositor path)
@@ -772,11 +758,11 @@ mod tests {
         assert!(lua.contains("switcher prev --hold"));
         assert!(lua.contains("SUPER + code:49"));
         assert!(lua.contains("switcher next --hold --same-app"));
-        assert!(lua.contains("SUPER + Space"));
         assert!(lua.contains("no_warps = true"));
         assert!(lua.contains("on_focus_under_fullscreen = 1"));
-        assert!(lua.contains("ai toggle"));
-        assert!(lua.contains("strawhat-ai"));
+        assert!(!lua.contains("ai toggle"));
+        assert!(!lua.contains("strawhat-ai"));
+        assert!(!lua.contains("SUPER + Space"));
         assert!(lua.contains("strawhat-wallpaper"));
         assert!(lua.contains("SUPER + Q"));
         assert!(lua.contains("window close"));
@@ -810,7 +796,8 @@ mod tests {
         assert!(conf.contains("ALT, Tab"));
         assert!(conf.contains("ALT SHIFT, Tab"));
         assert!(conf.contains("SUPER, code:49"));
-        assert!(conf.contains("SUPER, Space"));
+        assert!(!conf.contains("ai toggle"));
+        assert!(!conf.contains("SUPER, Space"));
         assert!(conf.contains("no_warps = true"));
         assert!(conf.contains("on_focus_under_fullscreen = 1"));
 

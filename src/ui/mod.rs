@@ -1,4 +1,3 @@
-pub mod assistant;
 pub mod dock;
 pub mod draw;
 pub mod overview;

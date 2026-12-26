@@ -1,4 +1,3 @@
-mod ai;
 mod apps;
 mod compositor;
 mod config;
@@ -184,10 +183,6 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         }
         "drag-end" => send_and_print(&IpcCommand::DragEnd),
         "wallpaper" => handle_wallpaper_cli(&args[1..]),
-        "ai" => handle_ai_cli(&args[1..]),
-        "mcp" => ai::mcp::run_mcp_stdio_server(),
-        "voice-worker" => ai::voice::run_voice_worker_cli(&args[1..]),
-        "voice" => handle_voice_cli(&args[1..]),
         "status" => send_and_print(&IpcCommand::Status),
         "quit" | "stop" => send_and_print(&IpcCommand::Quit),
         "setup" => {
@@ -257,7 +252,9 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 "steam_wpe_config": wallpaper_engine::steam_wpe_config_path(),
                 "enabled": cfg.wallpaper_engine.enabled,
                 "configured_bg": cfg.wallpaper_engine.bg,
+                "running": wallpaper_engine::is_running(),
                 "running_bg": running,
+                "lwe_log": wallpaper_engine::lwe_log_path(),
                 "engine": "linux-wallpaperengine",
                 "scaling": cfg.wallpaper_engine.scaling,
                 "fps": cfg.wallpaper_engine.fps,
@@ -342,7 +339,9 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
         "sync" => {
             let install = wallpaper_engine::find_steam_wpe_install_dir()
                 .ok_or("Steam Wallpaper Engine installation not found")?;
-            let cfg_path = install.join("config.json");
+            let cfg_path = wallpaper_engine::steam_wpe_config_path().ok_or(
+                "Wallpaper Engine config.json not found — open Wallpaper Engine and pick a wallpaper",
+            )?;
             let state = wallpaper_engine::parse_steam_wpe_config(&cfg_path, &install)
                 .ok_or("failed to parse Steam Wallpaper Engine config.json")?;
             let mut cfg = Config::load();
@@ -392,80 +391,6 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn handle_ai_cli(args: &[String]) -> Result<(), String> {
-    let sub = args.first().map(String::as_str).unwrap_or("toggle");
-    match sub {
-        "toggle" => send_and_print(&IpcCommand::AiToggle),
-        "ask" => {
-            let prompt = args[1..].join(" ");
-            if prompt.trim().is_empty() {
-                return Err("usage: strawhat ai ask <prompt>".to_string());
-            }
-            send_and_print(&IpcCommand::AiAsk { prompt })
-        }
-        "stop" => send_and_print(&IpcCommand::AiStop),
-        "clear" => send_and_print(&IpcCommand::AiClear),
-        "reset" => send_and_print(&IpcCommand::AiReset),
-        "listen" => {
-            let mode = args.get(1).map(String::as_str).unwrap_or("toggle").to_string();
-            send_and_print(&IpcCommand::AiListen { mode })
-        }
-        "annotate" => {
-            let json = args[1..].join(" ");
-            if json.trim().is_empty() {
-                return Err("usage: strawhat ai annotate '<json>'".to_string());
-            }
-            send_and_print(&IpcCommand::AiAnnotate { json })
-        }
-        "status" => send_and_print(&IpcCommand::AiStatus),
-        "models" => {
-            let cfg = Config::load();
-            let models = ai::opencode::list_opencode_models(&cfg.ai)?;
-            for m in models {
-                println!("{m}");
-            }
-            Ok(())
-        }
-        other => Err(format!(
-            "usage: strawhat ai <toggle|ask <prompt>|stop|clear|reset|models|listen [on|off|toggle]|annotate <json>|status> (got '{other}')"
-        )),
-    }
-}
-
-fn handle_voice_cli(args: &[String]) -> Result<(), String> {
-    let sub = args.first().map(String::as_str).unwrap_or("status");
-    match sub {
-        "install" => ai::voice::install_gigaam_v4(),
-        "status" => {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "gigaam_installed": ai::voice::is_gigaam_installed(),
-                    "gigaam_vad_installed": ai::voice::is_gigaam_vad_installed(),
-                    "openwakeword_installed": ai::voice::is_openwakeword_installed(),
-                    "onnxruntime_lib": ai::voice::find_onnxruntime_lib(),
-                    "model_dir": ai::voice::gigaam_model_dir(),
-                    "vad_dir": ai::voice::gigaam_vad_dir(),
-                    "openwakeword_dir": ai::voice::openwakeword_dir(),
-                })
-            );
-            Ok(())
-        }
-        "transcribe" => {
-            let wav = args
-                .get(1)
-                .ok_or("usage: strawhat voice transcribe <wav-path>")?;
-            let cfg = Config::load();
-            let text = ai::voice::transcribe_file_once(std::path::Path::new(wav), &cfg.ai)?;
-            println!("{text}");
-            Ok(())
-        }
-        other => Err(format!(
-            "usage: strawhat voice <install|status|transcribe <wav>> (got '{other}')"
-        )),
-    }
-}
-
 fn send_and_print(cmd: &IpcCommand) -> Result<(), String> {
     let resp = send_command(cmd)?;
     if let Some(data) = resp.data {
@@ -504,8 +429,6 @@ USAGE:
     strawhat ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
     strawhat ocr-worker <png> [langs]        Internal subprocess OCR runner
     strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine natively
-    strawhat ai <toggle|ask|stop|clear|listen|annotate|status>  SkyDive-style AI Assistant
-    strawhat voice <install|status|transcribe>  GigaAM v4 voice recognition & wake word
     strawhat status                          Show daemon status & active protocols
     strawhat setup [--apply] [--compositor] [--mode floating|tiling]
     strawhat quit                            Stop running daemon

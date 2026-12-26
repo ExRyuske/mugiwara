@@ -101,8 +101,6 @@ pub enum BufferSlot {
     Overlay(usize),
     SnapPreview(usize),
     Dock(usize),
-    AiOverlay(usize),
-    AiPrompt(usize),
     Capture,
 }
 

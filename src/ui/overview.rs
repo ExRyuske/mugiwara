@@ -47,11 +47,22 @@ pub enum HitTarget {
     WorkspaceThumb(usize),
     WorkspaceCard(usize),
     AppTile(usize),
+    AppFolder(String),
+    FolderAppTile(String, usize),
+    HiddenAppTile(usize),
     HiddenFolder,
-    HiddenBack,
+    FolderBackdrop,
+    FolderPopup,
+    FolderRenameStart,
+    FolderRenameConfirm,
+    FolderClose,
     AppMenuPin(String),
     AppMenuNewWindow(String),
+    AppMenuRemoveFromFolder(String, String),
     AppMenuToggleHide(String),
+    FolderMenuOpen(String),
+    FolderMenuRename(String),
+    FolderMenuDelete(String),
     SearchWindowRow(usize),
     SearchAppRow(usize),
     SearchClear,
@@ -61,11 +72,60 @@ pub enum HitTarget {
 }
 
 #[derive(Debug, Clone)]
-pub struct AppTileMenu {
+pub enum GridContextMenu {
+    App {
+        desktop_id: String,
+        is_hidden: bool,
+        in_folder_id: Option<String>,
+        anchor_x: f32,
+        anchor_y: f32,
+    },
+    Folder {
+        folder_id: String,
+        anchor_x: f32,
+        anchor_y: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenFolderKind {
+    User(String),
+    Hidden,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenFolderState {
+    pub kind: OpenFolderKind,
+    pub selected_index: usize,
+    pub scroll_y: f32,
+    pub max_scroll_y: f32,
+    pub cols: usize,
+    pub tile_h: f32,
+    pub row_step: f32,
+    pub view_h: f32,
+    pub popup_rect: Option<RectF>,
+    pub renaming: bool,
+    pub rename_draft: String,
+    pub rename_all_selected: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraggedApp {
     pub desktop_id: String,
-    pub is_hidden: bool,
-    pub anchor_x: f32,
-    pub anchor_y: f32,
+    pub app_idx: usize,
+    pub from_folder_id: Option<String>,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootGridItem {
+    Folder(usize),
+    App(usize),
+    HiddenFolder,
 }
 
 #[derive(Debug, Clone)]
@@ -139,9 +199,11 @@ pub struct OverviewState {
     pub search_query: String,
     pub search_all_selected: bool,
     pub hidden_apps: Vec<String>,
-    pub viewing_hidden_folder: bool,
+    pub app_folders: Vec<crate::config::AppFolder>,
+    pub open_folder: Option<OpenFolderState>,
     pub opened_directly_to_apps: bool,
-    pub app_menu: Option<AppTileMenu>,
+    pub app_menu: Option<GridContextMenu>,
+    pub drag_app: Option<DraggedApp>,
     pub selected_index: usize,
     pub hover_target: Option<HitTarget>,
     pub drag_window: Option<DraggedWindow>,
@@ -214,9 +276,11 @@ impl OverviewState {
             search_query: String::new(),
             search_all_selected: false,
             hidden_apps: Vec::new(),
-            viewing_hidden_folder: false,
+            app_folders: Vec::new(),
+            open_folder: None,
             opened_directly_to_apps: mode == OverlayViewMode::AppGrid,
             app_menu: None,
+            drag_app: None,
             selected_index: 0,
             hover_target: None,
             drag_window: None,
@@ -306,9 +370,11 @@ impl OverviewState {
             search_query: String::new(),
             search_all_selected: false,
             hidden_apps: Vec::new(),
-            viewing_hidden_folder: false,
+            app_folders: Vec::new(),
+            open_folder: None,
             opened_directly_to_apps: mode == OverlayViewMode::AppGrid,
             app_menu: None,
+            drag_app: None,
             selected_index: 0,
             hover_target: None,
             drag_window: None,
@@ -374,10 +440,134 @@ impl OverviewState {
             .collect()
     }
 
-    pub fn open_app_menu(&mut self, desktop_id: String, is_hidden: bool, x: f32, y: f32) {
-        self.app_menu = Some(AppTileMenu {
+    pub fn folder_app_entries<'a>(
+        &self,
+        folder_id: &str,
+        apps: &'a AppRegistry,
+    ) -> Vec<(usize, &'a DesktopApp)> {
+        let Some(folder) = self.app_folders.iter().find(|f| f.id == folder_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for did in &folder.apps {
+            let low = did.trim().to_lowercase();
+            if low.is_empty() {
+                continue;
+            }
+            if let Some((idx, app)) = apps
+                .apps()
+                .iter()
+                .enumerate()
+                .find(|(_, a)| a.desktop_id.trim().to_lowercase() == low)
+            {
+                if !self.is_app_hidden(&app.desktop_id) && !out.iter().any(|(oi, _)| *oi == idx) {
+                    out.push((idx, app));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn root_app_grid_entries(&self, apps: &AppRegistry) -> Vec<RootGridItem> {
+        let mut out = Vec::new();
+        let mut in_folder_ids: Vec<usize> = Vec::new();
+        for (fi, folder) in self.app_folders.iter().enumerate() {
+            let members = self.folder_app_entries(&folder.id, apps);
+            if !members.is_empty() {
+                out.push(RootGridItem::Folder(fi));
+                for (idx, _) in members {
+                    if !in_folder_ids.contains(&idx) {
+                        in_folder_ids.push(idx);
+                    }
+                }
+            }
+        }
+        for (idx, _) in self.visible_apps(apps) {
+            if !in_folder_ids.contains(&idx) {
+                out.push(RootGridItem::App(idx));
+            }
+        }
+        if !self.hidden_app_entries(apps).is_empty() {
+            out.push(RootGridItem::HiddenFolder);
+        }
+        out
+    }
+
+    pub fn open_user_folder(&mut self, folder_id: String, start_renaming: bool) {
+        let draft = self
+            .app_folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
+        self.open_folder = Some(OpenFolderState {
+            kind: OpenFolderKind::User(folder_id),
+            selected_index: 0,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            cols: 3,
+            tile_h: 118.0,
+            row_step: 132.0,
+            view_h: 320.0,
+            popup_rect: None,
+            renaming: start_renaming,
+            rename_draft: draft,
+            rename_all_selected: start_renaming,
+        });
+        self.app_menu = None;
+        self.hover_target = None;
+    }
+
+    pub fn open_hidden_folder(&mut self) {
+        self.open_folder = Some(OpenFolderState {
+            kind: OpenFolderKind::Hidden,
+            selected_index: 0,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
+            cols: 3,
+            tile_h: 118.0,
+            row_step: 132.0,
+            view_h: 320.0,
+            popup_rect: None,
+            renaming: false,
+            rename_draft: String::new(),
+            rename_all_selected: false,
+        });
+        self.app_menu = None;
+        self.hover_target = None;
+    }
+
+    pub fn close_open_folder(&mut self) -> bool {
+        self.open_folder.take().is_some()
+    }
+
+    pub fn is_renaming_folder(&self) -> bool {
+        self.open_folder
+            .as_ref()
+            .map(|f| f.renaming)
+            .unwrap_or(false)
+    }
+
+    pub fn open_app_menu(
+        &mut self,
+        desktop_id: String,
+        is_hidden: bool,
+        in_folder_id: Option<String>,
+        x: f32,
+        y: f32,
+    ) {
+        self.app_menu = Some(GridContextMenu::App {
             desktop_id,
             is_hidden,
+            in_folder_id,
+            anchor_x: x,
+            anchor_y: y,
+        });
+    }
+
+    pub fn open_folder_menu(&mut self, folder_id: String, x: f32, y: f32) {
+        self.app_menu = Some(GridContextMenu::Folder {
+            folder_id,
             anchor_x: x,
             anchor_y: y,
         });
@@ -385,6 +575,33 @@ impl OverviewState {
 
     pub fn close_app_menu(&mut self) -> bool {
         self.app_menu.take().is_some()
+    }
+
+    pub fn hit_test_app_drop_target(
+        &self,
+        px: f32,
+        py: f32,
+        dragged_desktop_id: &str,
+        apps: &AppRegistry,
+    ) -> Option<HitTarget> {
+        let drag_low = dragged_desktop_id.trim().to_lowercase();
+        for (rect, target) in self.hit_regions.iter().rev() {
+            if !rect.contains(px, py) {
+                continue;
+            }
+            match target {
+                HitTarget::AppFolder(fid) => return Some(HitTarget::AppFolder(fid.clone())),
+                HitTarget::AppTile(idx) => {
+                    if let Some(app) = apps.apps().get(*idx) {
+                        if app.desktop_id.trim().to_lowercase() != drag_low {
+                            return Some(HitTarget::AppTile(*idx));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     pub fn select_workspace(&mut self, idx: usize) -> bool {
@@ -440,12 +657,16 @@ impl OverviewState {
         win_hits.sort_by_key(|a| std::cmp::Reverse(a.0));
         let win_indices = win_hits.into_iter().map(|(_, i)| i).collect();
 
+        let viewing_hidden = matches!(
+            self.open_folder.as_ref().map(|f| &f.kind),
+            Some(OpenFolderKind::Hidden)
+        );
         let app_hits = apps
             .search(&self.search_query)
             .into_iter()
             .filter(|(_, a)| {
                 let hid = self.is_app_hidden(&a.desktop_id);
-                if self.viewing_hidden_folder {
+                if viewing_hidden {
                     hid
                 } else {
                     !hid
@@ -484,14 +705,30 @@ impl OverviewState {
     }
 
     pub fn app_grid_total_tiles(&self, apps: &AppRegistry) -> usize {
-        if self.viewing_hidden_folder {
-            self.hidden_app_entries(apps).len()
+        if let Some(ref f) = self.open_folder {
+            match &f.kind {
+                OpenFolderKind::User(fid) => self.folder_app_entries(fid, apps).len(),
+                OpenFolderKind::Hidden => self.hidden_app_entries(apps).len(),
+            }
         } else {
-            self.visible_apps(apps).len() + usize::from(!self.hidden_app_entries(apps).is_empty())
+            self.root_app_grid_entries(apps).len()
         }
     }
 
     pub fn ensure_app_grid_selected_visible(&mut self) {
+        if let Some(ref mut f) = self.open_folder {
+            let cols = f.cols.max(1);
+            let row = f.selected_index / cols;
+            let row_top = row as f32 * f.row_step;
+            let row_bottom = row_top + f.tile_h;
+            if row_top < f.scroll_y {
+                f.scroll_y = row_top;
+            } else if row_bottom > f.scroll_y + f.view_h {
+                f.scroll_y = (row_bottom - f.view_h).max(0.0);
+            }
+            f.scroll_y = f.scroll_y.clamp(0.0, f.max_scroll_y);
+            return;
+        }
         let cols = self.app_grid_cols.max(1);
         let row = self.selected_index / cols;
         let row_top = row as f32 * self.app_grid_row_step;
@@ -509,6 +746,15 @@ impl OverviewState {
         if total == 0 {
             return false;
         }
+        if let Some(ref mut f) = self.open_folder {
+            let cols = f.cols.max(1);
+            let prev = f.selected_index;
+            let cur = prev.min(total - 1);
+            let next = step_grid_index(cur, total, cols, dx, dy);
+            f.selected_index = next;
+            self.ensure_app_grid_selected_visible();
+            return next != prev;
+        }
         let cols = self.app_grid_cols.max(1);
         let prev = self.selected_index;
         let cur = prev.min(total - 1);
@@ -520,6 +766,13 @@ impl OverviewState {
 
     pub fn select_app_grid_end(&mut self, apps: &AppRegistry) {
         let total = self.app_grid_total_tiles(apps);
+        if let Some(ref mut f) = self.open_folder {
+            if total > 0 {
+                f.selected_index = total - 1;
+            }
+            self.ensure_app_grid_selected_visible();
+            return;
+        }
         if total > 0 {
             self.selected_index = total - 1;
         }
@@ -594,7 +847,13 @@ impl OverviewState {
         };
         let settled_body_top = top_pad + search_h + 10.0 * s;
         let body_top = search_y + search_h + 10.0 * s;
-        let body_bottom = h - 76.0 * s;
+        let body_bottom = if matches!(self.mode, OverlayViewMode::AppGrid)
+            && self.search_query.trim().is_empty()
+        {
+            h - 84.0 * s
+        } else {
+            h - 76.0 * s
+        };
 
         // 2. Main Body (uses steady-state stage cache for Overview so hover/caret/drag & open zoom stay fast at 3440x1440)
         if !self.search_query.trim().is_empty() {
@@ -746,6 +1005,22 @@ impl OverviewState {
         for (rect, dhit) in &self.dock.hit_regions {
             self.hit_regions.push((*rect, HitTarget::Dock(*dhit)));
         }
+
+        // 5. GNOME-style open folder popup floating over the dimmed App Grid
+        if self.mode == OverlayViewMode::AppGrid
+            && self.search_query.trim().is_empty()
+            && self.open_folder.is_some()
+        {
+            self.render_open_folder_popup(pixmap, s, text, icons, apps);
+        }
+
+        // 6. Context menu (always above both root grid and open folder popup)
+        if self.mode == OverlayViewMode::AppGrid && self.search_query.trim().is_empty() {
+            self.render_grid_context_menu(pixmap, s, text, apps);
+        }
+
+        // 7. Floating dragged app preview
+        self.render_dragged_app_preview(pixmap, s, text, icons, apps);
     }
 
     fn ensure_bg_cache(&mut self, pw: u32, ph: u32) {
@@ -1608,7 +1883,7 @@ impl OverviewState {
     fn render_app_grid(
         &mut self,
         pixmap: &mut Pixmap,
-        mut area: RectF,
+        area: RectF,
         s: f32,
         ease: f32,
         text: &mut TextRenderer,
@@ -1616,69 +1891,21 @@ impl OverviewState {
         apps: &AppRegistry,
     ) {
         let hidden_entries = self.hidden_app_entries(apps);
-        if self.viewing_hidden_folder && hidden_entries.is_empty() {
-            self.viewing_hidden_folder = false;
+        if matches!(
+            self.open_folder.as_ref().map(|f| &f.kind),
+            Some(OpenFolderKind::Hidden)
+        ) && hidden_entries.is_empty()
+        {
+            self.open_folder = None;
         }
-        let entries: Vec<(usize, &DesktopApp)> = if self.viewing_hidden_folder {
-            hidden_entries.clone()
-        } else {
-            self.visible_apps(apps)
-        };
-        let show_hidden_folder = !self.viewing_hidden_folder && !hidden_entries.is_empty();
-
-        if self.viewing_hidden_folder {
-            let hdr_h = 38.0 * s;
-            let back_w = 104.0 * s;
-            let back_rect = RectF {
-                x: area.x + 12.0 * s,
-                y: area.y,
-                w: back_w,
-                h: 30.0 * s,
-            };
-            let back_hov = matches!(self.hover_target, Some(HitTarget::HiddenBack));
-            fill_rounded_rect(
-                pixmap,
-                back_rect.x,
-                back_rect.y,
-                back_rect.w,
-                back_rect.h,
-                15.0 * s,
-                if back_hov {
-                    theme::surface_hover()
-                } else {
-                    theme::surface()
-                },
-            );
-            text.draw_centered(
-                pixmap,
-                crate::i18n::tr("← Назад", "← Back"),
-                back_rect.x + back_rect.w * 0.5,
-                back_rect.y + back_rect.h * 0.5 + 4.5 * s,
-                12.5 * s,
-                theme::text(),
-                true,
-            );
-            self.hit_regions.push((back_rect, HitTarget::HiddenBack));
-
-            let title = format!(
-                "{} ({})",
-                crate::i18n::tr("Скрытые приложения", "Hidden apps"),
-                hidden_entries.len()
-            );
-            text.draw_centered(
-                pixmap,
-                &title,
-                area.x + area.w * 0.5,
-                area.y + 19.0 * s,
-                14.5 * s,
-                theme::text(),
-                true,
-            );
-            area.y += hdr_h + 6.0 * s;
-            area.h = (area.h - hdr_h - 6.0 * s).max(80.0 * s);
+        if let Some(OpenFolderKind::User(fid)) = self.open_folder.as_ref().map(|f| f.kind.clone()) {
+            if self.folder_app_entries(&fid, apps).is_empty() {
+                self.open_folder = None;
+            }
         }
 
-        let total_tiles = entries.len() + usize::from(show_hidden_folder);
+        let items = self.root_app_grid_entries(apps);
+        let total_tiles = items.len();
         if total_tiles == 0 {
             text.draw_centered(
                 pixmap,
@@ -1693,9 +1920,9 @@ impl OverviewState {
         }
 
         let tile_w = 136.0 * s;
-        let tile_h = 118.0 * s;
+        let tile_h = 122.0 * s;
         let gap_x = 18.0 * s;
-        let gap_y = 18.0 * s;
+        let gap_y = 16.0 * s;
         let eff_w = area.w.min(1560.0 * s);
         let cols = (((eff_w + gap_x) / (tile_w + gap_x)).floor() as usize).clamp(2, 10);
         let grid_w = cols as f32 * tile_w + (cols - 1) as f32 * gap_x;
@@ -1713,182 +1940,345 @@ impl OverviewState {
         let icon_sz = 56.0 * s;
         let icon_req = (icon_sz.ceil() as u32).clamp(48, 192);
         let y_slide = (1.0 - ease) * 20.0 * s;
+        let dragging_root_app = self
+            .drag_app
+            .as_ref()
+            .filter(|d| d.active && d.from_folder_id.is_none());
 
-        for (pos, &(orig_idx, app)) in entries.iter().enumerate() {
-            let row = pos / cols;
-            let col = pos % cols;
-            let tx = start_x + col as f32 * (tile_w + gap_x);
-            let ty = area.y + y_slide + row as f32 * (tile_h + gap_y) - self.scroll_y;
-            if ty + tile_h < area.y - 8.0 * s || ty > area.y + area.h + 8.0 * s {
-                continue;
-            }
-            let hovered = matches!(self.hover_target, Some(HitTarget::AppTile(i)) if i == orig_idx);
-            let selected = pos == sel;
-            if hovered || selected {
-                fill_rounded_rect(
-                    pixmap,
-                    tx,
-                    ty,
-                    tile_w,
-                    tile_h,
-                    14.0 * s,
-                    if selected {
-                        theme::accent_soft()
-                    } else {
-                        theme::surface_hover()
-                    },
-                );
-                if selected {
-                    stroke_rounded_rect(
-                        pixmap,
-                        tx,
-                        ty,
-                        tile_w,
-                        tile_h,
-                        14.0 * s,
-                        1.4 * s,
-                        theme::accent(),
-                    );
+        let clip_w = pixmap.width();
+        let clip_h = area.h.ceil().max(1.0) as u32;
+        if let Some(mut grid_pm) = Pixmap::new(clip_w, clip_h) {
+            for (pos, item) in items.iter().enumerate() {
+                let row = pos / cols;
+                let col = pos % cols;
+                let tx = start_x + col as f32 * (tile_w + gap_x);
+                let ty_local = y_slide + row as f32 * (tile_h + gap_y) - self.scroll_y;
+                if ty_local + tile_h < -8.0 * s || ty_local > area.h + 8.0 * s {
+                    continue;
                 }
-            }
+                let ty = area.y + ty_local;
+                let selected = self.open_folder.is_none() && pos == sel;
 
-            let ix = tx + (tile_w - icon_sz) * 0.5;
-            let iy = ty + 14.0 * s;
-            let is_pinned =
-                self.dock.items.iter().any(|it| {
-                    it.pinned && it.desktop_id.as_deref() == Some(app.desktop_id.as_str())
-                });
-            if is_pinned {
-                let px = tx + tile_w - 14.0 * s;
-                let py = ty + 14.0 * s;
-                let mut pb = tiny_skia::PathBuilder::new();
-                pb.push_circle(px, py, 3.6 * s);
-                if let Some(p) = pb.finish() {
-                    let mut paint = tiny_skia::Paint::default();
-                    paint.set_color(theme::accent());
-                    paint.anti_alias = true;
-                    pixmap.fill_path(
-                        &p,
-                        &paint,
-                        tiny_skia::FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                }
-            }
-            if self.app_is_running(app, apps) {
-                let rx = tx + tile_w * 0.5;
-                let ry = ty + tile_h - 6.5 * s;
-                fill_rounded_rect(
-                    pixmap,
-                    rx - 5.5 * s,
-                    ry - 1.8 * s,
-                    11.0 * s,
-                    3.6 * s,
-                    1.8 * s,
-                    theme::accent(),
-                );
-            }
-            draw_icon_or_badge(
-                pixmap,
-                icons,
-                text,
-                app.icon.as_deref(),
-                &app.name,
-                ix,
-                iy,
-                icon_sz,
-                icon_req,
-            );
+                let hit_target = match item {
+                    RootGridItem::App(orig_idx) => {
+                        let app = &apps.apps()[*orig_idx];
+                        let is_drag_src = dragging_root_app
+                            .map(|d| d.app_idx == *orig_idx)
+                            .unwrap_or(false);
+                        let is_drop_hov = dragging_root_app
+                            .map(|d| {
+                                !is_drag_src
+                                    && d.cur_x >= tx
+                                    && d.cur_x <= tx + tile_w
+                                    && d.cur_y >= ty
+                                    && d.cur_y <= ty + tile_h
+                            })
+                            .unwrap_or(false);
+                        let hovered = self.open_folder.is_none()
+                            && matches!(self.hover_target, Some(HitTarget::AppTile(i)) if i == *orig_idx);
+                        if is_drop_hov {
+                            fill_rounded_rect(
+                                &mut grid_pm,
+                                tx,
+                                ty_local,
+                                tile_w,
+                                tile_h,
+                                16.0 * s,
+                                theme::accent_alpha(55),
+                            );
+                            stroke_rounded_rect(
+                                &mut grid_pm,
+                                tx,
+                                ty_local,
+                                tile_w,
+                                tile_h,
+                                16.0 * s,
+                                2.0 * s,
+                                theme::accent(),
+                            );
+                        } else if hovered || selected {
+                            fill_rounded_rect(
+                                &mut grid_pm,
+                                tx,
+                                ty_local,
+                                tile_w,
+                                tile_h,
+                                14.0 * s,
+                                if selected {
+                                    theme::accent_soft()
+                                } else {
+                                    theme::surface_hover()
+                                },
+                            );
+                            if selected {
+                                stroke_rounded_rect(
+                                    &mut grid_pm,
+                                    tx,
+                                    ty_local,
+                                    tile_w,
+                                    tile_h,
+                                    14.0 * s,
+                                    1.4 * s,
+                                    theme::accent(),
+                                );
+                            }
+                        }
 
-            let lines = text.wrap_two_lines(&app.name, tile_w - 14.0 * s, 12.0 * s, false);
-            for (li, line) in lines.iter().enumerate() {
-                text.draw_centered(
-                    pixmap,
-                    line,
-                    tx + tile_w * 0.5,
-                    iy + icon_sz + 18.0 * s + li as f32 * 15.0 * s,
-                    12.0 * s,
-                    theme::text(),
-                    false,
-                );
-            }
-
-            if ty < area.y + area.h && ty + tile_h > area.y {
-                let clipped_y = ty.max(area.y);
-                let clipped_h = (ty + tile_h).min(area.y + area.h) - clipped_y;
-                self.hit_regions.push((
-                    RectF {
-                        x: tx,
-                        y: clipped_y,
-                        w: tile_w,
-                        h: clipped_h,
-                    },
-                    HitTarget::AppTile(orig_idx),
-                ));
-            }
-        }
-
-        if show_hidden_folder {
-            let pos = entries.len();
-            let row = pos / cols;
-            let col = pos % cols;
-            let tx = start_x + col as f32 * (tile_w + gap_x);
-            let ty = area.y + y_slide + row as f32 * (tile_h + gap_y) - self.scroll_y;
-            if ty + tile_h >= area.y - 8.0 * s && ty <= area.y + area.h + 8.0 * s {
-                let hovered = matches!(self.hover_target, Some(HitTarget::HiddenFolder));
-                let selected = pos == sel;
-                if hovered || selected {
-                    fill_rounded_rect(
-                        pixmap,
-                        tx,
-                        ty,
-                        tile_w,
-                        tile_h,
-                        14.0 * s,
-                        if selected {
-                            theme::accent_soft()
+                        let ix = tx + (tile_w - icon_sz) * 0.5;
+                        let iy = ty_local + 12.0 * s;
+                        if is_drag_src {
+                            fill_rounded_rect(
+                                &mut grid_pm,
+                                ix,
+                                iy,
+                                icon_sz,
+                                icon_sz,
+                                14.0 * s,
+                                Color::from_rgba8(255, 255, 255, 22),
+                            );
                         } else {
-                            theme::surface_hover()
-                        },
-                    );
-                }
-                let fsz = icon_sz;
-                let fx = tx + (tile_w - fsz) * 0.5;
-                let fy = ty + 14.0 * s;
-                fill_rounded_rect(pixmap, fx, fy, fsz, fsz, 14.0 * s, theme::surface());
-                stroke_rounded_rect(pixmap, fx, fy, fsz, fsz, 14.0 * s, 1.1 * s, theme::border());
-                let mini_sz = (fsz - 18.0 * s) * 0.5;
-                let mini_req = (mini_sz.ceil() as u32).clamp(24, 96);
-                for (mi, (_, happ)) in hidden_entries.iter().take(4).enumerate() {
-                    let mx = fx + 6.0 * s + (mi % 2) as f32 * (mini_sz + 6.0 * s);
-                    let my = fy + 6.0 * s + (mi / 2) as f32 * (mini_sz + 6.0 * s);
-                    draw_icon_or_badge(
-                        pixmap,
-                        icons,
-                        text,
-                        happ.icon.as_deref(),
-                        &happ.name,
-                        mx,
-                        my,
-                        mini_sz,
-                        mini_req,
-                    );
-                }
-                let flbl = format!(
-                    "{} ({})",
-                    crate::i18n::tr("Скрытые", "Hidden"),
-                    hidden_entries.len()
-                );
-                text.draw_centered(
-                    pixmap,
-                    &flbl,
-                    tx + tile_w * 0.5,
-                    fy + fsz + 18.0 * s,
-                    12.0 * s,
-                    theme::text(),
-                    false,
-                );
+                            if self.app_is_running(app, apps) {
+                                fill_rounded_rect(
+                                    &mut grid_pm,
+                                    tx + tile_w * 0.5 - 5.5 * s,
+                                    ty_local + tile_h - 4.5 * s - 1.8 * s,
+                                    11.0 * s,
+                                    3.6 * s,
+                                    1.8 * s,
+                                    theme::accent(),
+                                );
+                            }
+                            draw_icon_or_badge(
+                                &mut grid_pm,
+                                icons,
+                                text,
+                                app.icon.as_deref(),
+                                &app.name,
+                                ix,
+                                iy,
+                                icon_sz,
+                                icon_req,
+                            );
+                        }
+                        let lines =
+                            text.wrap_two_lines(&app.name, tile_w - 14.0 * s, 12.0 * s, false);
+                        for (li, line) in lines.iter().enumerate() {
+                            text.draw_centered(
+                                &mut grid_pm,
+                                line,
+                                tx + tile_w * 0.5,
+                                iy + icon_sz + 18.0 * s + li as f32 * 14.5 * s,
+                                12.0 * s,
+                                if is_drag_src {
+                                    theme::text_muted()
+                                } else {
+                                    theme::text()
+                                },
+                                false,
+                            );
+                        }
+                        HitTarget::AppTile(*orig_idx)
+                    }
+                    RootGridItem::Folder(fi) => {
+                        let folder = &self.app_folders[*fi];
+                        let members = self.folder_app_entries(&folder.id, apps);
+                        let is_drop_hov = dragging_root_app
+                            .map(|_| {
+                                let d = dragging_root_app.unwrap();
+                                d.cur_x >= tx
+                                    && d.cur_x <= tx + tile_w
+                                    && d.cur_y >= ty
+                                    && d.cur_y <= ty + tile_h
+                            })
+                            .unwrap_or(false);
+                        let hovered = self.open_folder.is_none()
+                            && matches!(&self.hover_target, Some(HitTarget::AppFolder(id)) if id == &folder.id);
+                        if is_drop_hov || hovered || selected {
+                            fill_rounded_rect(
+                                &mut grid_pm,
+                                tx,
+                                ty_local,
+                                tile_w,
+                                tile_h,
+                                14.0 * s,
+                                if is_drop_hov {
+                                    theme::accent_alpha(55)
+                                } else if selected {
+                                    theme::accent_soft()
+                                } else {
+                                    theme::surface_hover()
+                                },
+                            );
+                            if is_drop_hov || selected {
+                                stroke_rounded_rect(
+                                    &mut grid_pm,
+                                    tx,
+                                    ty_local,
+                                    tile_w,
+                                    tile_h,
+                                    14.0 * s,
+                                    if is_drop_hov { 2.0 * s } else { 1.4 * s },
+                                    theme::accent(),
+                                );
+                            }
+                        }
+
+                        let fsz = icon_sz;
+                        let fx = tx + (tile_w - fsz) * 0.5;
+                        let fy = ty_local + 12.0 * s;
+                        fill_rounded_rect(
+                            &mut grid_pm,
+                            fx,
+                            fy,
+                            fsz,
+                            fsz,
+                            15.0 * s,
+                            theme::surface(),
+                        );
+                        stroke_rounded_rect(
+                            &mut grid_pm,
+                            fx,
+                            fy,
+                            fsz,
+                            fsz,
+                            15.0 * s,
+                            if is_drop_hov { 1.8 * s } else { 1.1 * s },
+                            if is_drop_hov {
+                                theme::accent()
+                            } else {
+                                theme::border()
+                            },
+                        );
+                        let mini_sz = (fsz - 16.0 * s) * 0.5;
+                        let mini_req = (mini_sz.ceil() as u32).clamp(24, 96);
+                        for (mi, (_, mapp)) in members.iter().take(4).enumerate() {
+                            let mx = fx + 5.5 * s + (mi % 2) as f32 * (mini_sz + 5.0 * s);
+                            let my = fy + 5.5 * s + (mi / 2) as f32 * (mini_sz + 5.0 * s);
+                            draw_icon_or_badge(
+                                &mut grid_pm,
+                                icons,
+                                text,
+                                mapp.icon.as_deref(),
+                                &mapp.name,
+                                mx,
+                                my,
+                                mini_sz,
+                                mini_req,
+                            );
+                        }
+                        if members.iter().any(|(_, a)| self.app_is_running(a, apps)) {
+                            fill_rounded_rect(
+                                &mut grid_pm,
+                                tx + tile_w * 0.5 - 5.5 * s,
+                                ty_local + tile_h - 4.5 * s - 1.8 * s,
+                                11.0 * s,
+                                3.6 * s,
+                                1.8 * s,
+                                theme::accent(),
+                            );
+                        }
+                        let lines =
+                            text.wrap_two_lines(&folder.name, tile_w - 14.0 * s, 12.0 * s, false);
+                        for (li, line) in lines.iter().enumerate() {
+                            text.draw_centered(
+                                &mut grid_pm,
+                                line,
+                                tx + tile_w * 0.5,
+                                fy + fsz + 18.0 * s + li as f32 * 14.5 * s,
+                                12.0 * s,
+                                theme::text(),
+                                false,
+                            );
+                        }
+                        HitTarget::AppFolder(folder.id.clone())
+                    }
+                    RootGridItem::HiddenFolder => {
+                        let hovered = self.open_folder.is_none()
+                            && matches!(self.hover_target, Some(HitTarget::HiddenFolder));
+                        if hovered || selected {
+                            fill_rounded_rect(
+                                &mut grid_pm,
+                                tx,
+                                ty_local,
+                                tile_w,
+                                tile_h,
+                                14.0 * s,
+                                if selected {
+                                    theme::accent_soft()
+                                } else {
+                                    theme::surface_hover()
+                                },
+                            );
+                            if selected {
+                                stroke_rounded_rect(
+                                    &mut grid_pm,
+                                    tx,
+                                    ty_local,
+                                    tile_w,
+                                    tile_h,
+                                    14.0 * s,
+                                    1.4 * s,
+                                    theme::accent(),
+                                );
+                            }
+                        }
+                        let fsz = icon_sz;
+                        let fx = tx + (tile_w - fsz) * 0.5;
+                        let fy = ty_local + 12.0 * s;
+                        fill_rounded_rect(
+                            &mut grid_pm,
+                            fx,
+                            fy,
+                            fsz,
+                            fsz,
+                            15.0 * s,
+                            theme::surface(),
+                        );
+                        stroke_rounded_rect(
+                            &mut grid_pm,
+                            fx,
+                            fy,
+                            fsz,
+                            fsz,
+                            15.0 * s,
+                            1.1 * s,
+                            theme::border(),
+                        );
+                        let mini_sz = (fsz - 16.0 * s) * 0.5;
+                        let mini_req = (mini_sz.ceil() as u32).clamp(24, 96);
+                        for (mi, (_, happ)) in hidden_entries.iter().take(4).enumerate() {
+                            let mx = fx + 5.5 * s + (mi % 2) as f32 * (mini_sz + 5.0 * s);
+                            let my = fy + 5.5 * s + (mi / 2) as f32 * (mini_sz + 5.0 * s);
+                            draw_icon_or_badge(
+                                &mut grid_pm,
+                                icons,
+                                text,
+                                happ.icon.as_deref(),
+                                &happ.name,
+                                mx,
+                                my,
+                                mini_sz,
+                                mini_req,
+                            );
+                        }
+                        let flbl = format!(
+                            "{} ({})",
+                            crate::i18n::tr("Скрытые", "Hidden"),
+                            hidden_entries.len()
+                        );
+                        text.draw_centered(
+                            &mut grid_pm,
+                            &flbl,
+                            tx + tile_w * 0.5,
+                            fy + fsz + 18.0 * s,
+                            12.0 * s,
+                            theme::text(),
+                            false,
+                        );
+                        HitTarget::HiddenFolder
+                    }
+                };
+
                 if ty < area.y + area.h && ty + tile_h > area.y {
                     let clipped_y = ty.max(area.y);
                     let clipped_h = (ty + tile_h).min(area.y + area.h) - clipped_y;
@@ -1899,87 +2289,19 @@ impl OverviewState {
                             w: tile_w,
                             h: clipped_h,
                         },
-                        HitTarget::HiddenFolder,
+                        hit_target,
                     ));
                 }
             }
-        }
 
-        if let Some(menu) = self.app_menu.clone() {
-            let is_pinned =
-                self.dock.items.iter().any(|it| {
-                    it.pinned && it.desktop_id.as_deref() == Some(menu.desktop_id.as_str())
-                });
-            let is_running = apps
-                .find_by_id(&menu.desktop_id)
-                .map(|a| self.app_is_running(a, apps))
-                .unwrap_or(false);
-            let mut rows = vec![(
-                if is_pinned {
-                    crate::i18n::tr("Открепить от панели", "Unpin from dock")
-                } else {
-                    crate::i18n::tr("Закрепить в панели", "Pin to dock")
-                },
-                HitTarget::AppMenuPin(menu.desktop_id.clone()),
-            )];
-            if is_running {
-                rows.push((
-                    crate::i18n::tr("Новое окно", "New window"),
-                    HitTarget::AppMenuNewWindow(menu.desktop_id.clone()),
-                ));
-            }
-            rows.push((
-                if menu.is_hidden {
-                    crate::i18n::tr("Показать приложение", "Show application")
-                } else {
-                    crate::i18n::tr("Скрыть приложение", "Hide application")
-                },
-                HitTarget::AppMenuToggleHide(menu.desktop_id.clone()),
-            ));
-            let mw = 212.0 * s;
-            let row_h = 34.0 * s;
-            let pad_y = 6.0 * s;
-            let mh = rows.len() as f32 * row_h + pad_y * 2.0;
-            let pw = pixmap.width() as f32;
-            let ph = pixmap.height() as f32;
-            let mx = menu
-                .anchor_x
-                .clamp(8.0 * s, (pw - mw - 8.0 * s).max(8.0 * s));
-            let my = menu
-                .anchor_y
-                .clamp(8.0 * s, (ph - mh - 8.0 * s).max(8.0 * s));
-            draw_context_menu_box(pixmap, mx, my, mw, mh, s);
-            let fs = 12.5 * s;
-            for (ri, (lbl, target)) in rows.into_iter().enumerate() {
-                let ry = my + pad_y + ri as f32 * row_h;
-                let rrect = RectF {
-                    x: mx + 5.0 * s,
-                    y: ry,
-                    w: mw - 10.0 * s,
-                    h: row_h,
-                };
-                if self.hover_target.as_ref() == Some(&target) {
-                    fill_rounded_rect(
-                        pixmap,
-                        rrect.x,
-                        rrect.y,
-                        rrect.w,
-                        rrect.h,
-                        8.0 * s,
-                        theme::hover_overlay(),
-                    );
-                }
-                text.draw(
-                    pixmap,
-                    lbl,
-                    rrect.x + 12.0 * s,
-                    rrect.y + rrect.h * 0.5 + fs * 0.34,
-                    fs,
-                    theme::text(),
-                    false,
-                );
-                self.hit_regions.push((rrect, target));
-            }
+            pixmap.draw_pixmap(
+                0,
+                area.y.round() as i32,
+                grid_pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
         }
 
         if self.max_scroll_y > 1.0 {
@@ -2006,6 +2328,689 @@ impl OverviewState {
                 Color::from_rgba8(140, 155, 190, 140),
             );
         }
+    }
+
+    fn render_open_folder_popup(
+        &mut self,
+        pixmap: &mut Pixmap,
+        s: f32,
+        text: &mut TextRenderer,
+        icons: &mut IconCache,
+        apps: &AppRegistry,
+    ) {
+        let Some(f_snapshot) = self.open_folder.clone() else {
+            return;
+        };
+        let (title, is_user_fid, members): (String, Option<String>, Vec<(usize, &DesktopApp)>) =
+            match &f_snapshot.kind {
+                OpenFolderKind::User(fid) => {
+                    let fname = self
+                        .app_folders
+                        .iter()
+                        .find(|f| &f.id == fid)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| crate::i18n::tr("Папка", "Folder").to_string());
+                    (fname, Some(fid.clone()), self.folder_app_entries(fid, apps))
+                }
+                OpenFolderKind::Hidden => {
+                    let hidden = self.hidden_app_entries(apps);
+                    (
+                        format!(
+                            "{} ({})",
+                            crate::i18n::tr("Скрытые", "Hidden"),
+                            hidden.len()
+                        ),
+                        None,
+                        hidden,
+                    )
+                }
+            };
+        if members.is_empty() {
+            self.open_folder = None;
+            return;
+        }
+
+        let sw = pixmap.width() as f32;
+        let sh = pixmap.height() as f32;
+        // Replace underlying hit regions so clicks behind the popup dismiss it cleanly.
+        self.hit_regions.clear();
+        fill_rect(pixmap, 0.0, 0.0, sw, sh, Color::from_rgba8(8, 10, 16, 150));
+        self.hit_regions.push((
+            RectF {
+                x: 0.0,
+                y: 0.0,
+                w: sw,
+                h: sh,
+            },
+            HitTarget::FolderBackdrop,
+        ));
+
+        let n = members.len();
+        let max_pw = (sw - 64.0 * s).max(360.0 * s);
+        let pw = (sw * 0.68).clamp(560.0 * s, 1480.0 * s).min(max_pw);
+        let pad_x = 32.0 * s;
+        let header_h = 68.0 * s;
+        let inner_pad_top = 14.0 * s;
+        let pad_bot = 26.0 * s;
+        let tile_w = 144.0 * s;
+        let tile_h = 130.0 * s;
+        let gap_x = 18.0 * s;
+        let gap_y = 18.0 * s;
+        let inner_w_est = (pw - pad_x * 2.0).max(tile_w);
+        let cols = (((inner_w_est + gap_x) / (tile_w + gap_x)).floor() as usize).clamp(3, 7);
+        let rows = n.div_ceil(cols);
+        let content_h = rows as f32 * tile_h + rows.saturating_sub(1) as f32 * gap_y;
+
+        let min_ph = (sh * 0.62).clamp(380.0 * s, 720.0 * s);
+        let max_ph = (sh * 0.80).clamp(440.0 * s, (sh - 80.0 * s).max(320.0 * s));
+        let ph = (header_h + inner_pad_top + content_h + pad_bot).clamp(min_ph, max_ph);
+        let px = (sw - pw) * 0.5;
+        let py = (sh - ph) * 0.5;
+        let pr = 26.0 * s;
+        let popup_rect = RectF {
+            x: px,
+            y: py,
+            w: pw,
+            h: ph,
+        };
+
+        let dragging_out = self
+            .drag_app
+            .as_ref()
+            .filter(|d| d.active && d.from_folder_id.is_some())
+            .map(|d| !popup_rect.contains(d.cur_x, d.cur_y))
+            .unwrap_or(false);
+
+        let d = theme::dock_bg();
+        let popup_bg = Color::from_rgba8(
+            (d.red() * 255.0).round() as u8,
+            (d.green() * 255.0).round() as u8,
+            (d.blue() * 255.0).round() as u8,
+            246,
+        );
+        draw_shadow_rounded_rect(pixmap, px, py, pw, ph, pr, 6);
+        fill_rounded_rect(pixmap, px, py, pw, ph, pr, popup_bg);
+        stroke_rounded_rect(
+            pixmap,
+            px,
+            py,
+            pw,
+            ph,
+            pr,
+            if dragging_out { 1.8 * s } else { 1.2 * s },
+            if dragging_out {
+                theme::accent()
+            } else {
+                theme::border()
+            },
+        );
+        self.hit_regions.push((popup_rect, HitTarget::FolderPopup));
+
+        // Close button (top-right inside folder card)
+        let cr = 13.0 * s;
+        let ccx = px + pw - 20.0 * s - cr * 0.5;
+        let ccy = py + header_h * 0.5;
+        let crect = RectF {
+            x: ccx - cr,
+            y: ccy - cr,
+            w: cr * 2.0,
+            h: cr * 2.0,
+        };
+        let close_hov = matches!(self.hover_target, Some(HitTarget::FolderClose));
+        fill_rounded_rect(
+            pixmap,
+            crect.x,
+            crect.y,
+            crect.w,
+            crect.h,
+            cr,
+            if close_hov {
+                theme::danger()
+            } else {
+                theme::surface_hover()
+            },
+        );
+        draw_close_icon(
+            pixmap,
+            ccx,
+            ccy,
+            4.2 * s,
+            1.6 * s,
+            if close_hov {
+                theme::danger_fg()
+            } else {
+                theme::text()
+            },
+        );
+        self.hit_regions.push((crect, HitTarget::FolderClose));
+
+        // Folder header title or inline rename input
+        if is_user_fid.is_some() && f_snapshot.renaming {
+            let max_group_w = (crect.x - (px + 20.0 * s) - 10.0 * s).max(180.0 * s);
+            let ok_w = 32.0 * s;
+            let gap_ok = 8.0 * s;
+            let input_w = (max_group_w - ok_w - gap_ok).clamp(200.0 * s, 380.0 * s);
+            let group_w = input_w + gap_ok + ok_w;
+            let input_h = 34.0 * s;
+            let ix = px + 20.0 * s + (max_group_w - group_w) * 0.5;
+            let iy = py + (header_h - input_h) * 0.5;
+            fill_rounded_rect(pixmap, ix, iy, input_w, input_h, 10.0 * s, theme::card_bg());
+            stroke_rounded_rect(
+                pixmap,
+                ix,
+                iy,
+                input_w,
+                input_h,
+                10.0 * s,
+                1.6 * s,
+                theme::accent(),
+            );
+            let fs = 14.5 * s;
+            let disp = text.ellipsize(&f_snapshot.rename_draft, input_w - 22.0 * s, fs, true);
+            let tw = text.measure(&disp, fs, true);
+            if f_snapshot.rename_all_selected && !disp.is_empty() {
+                fill_rounded_rect(
+                    pixmap,
+                    ix + 10.0 * s,
+                    iy + 6.0 * s,
+                    (tw + 4.0 * s).min(input_w - 18.0 * s),
+                    input_h - 12.0 * s,
+                    4.0 * s,
+                    theme::accent_alpha(95),
+                );
+            }
+            text.draw(
+                pixmap,
+                &disp,
+                ix + 12.0 * s,
+                iy + input_h * 0.5 + 5.0 * s,
+                fs,
+                theme::text(),
+                true,
+            );
+            if self.caret_visible && !f_snapshot.rename_all_selected {
+                fill_rect(
+                    pixmap,
+                    ix + 12.0 * s + tw + 2.0 * s,
+                    iy + 8.0 * s,
+                    1.6 * s,
+                    input_h - 16.0 * s,
+                    theme::accent(),
+                );
+            }
+            let ok_r = RectF {
+                x: ix + input_w + gap_ok,
+                y: iy,
+                w: ok_w,
+                h: input_h,
+            };
+            let ok_hov = matches!(self.hover_target, Some(HitTarget::FolderRenameConfirm));
+            fill_rounded_rect(
+                pixmap,
+                ok_r.x,
+                ok_r.y,
+                ok_r.w,
+                ok_r.h,
+                9.0 * s,
+                if ok_hov {
+                    theme::accent_alpha(225)
+                } else {
+                    theme::accent()
+                },
+            );
+            text.draw_centered(
+                pixmap,
+                "✓",
+                ok_r.x + ok_r.w * 0.5,
+                ok_r.y + ok_r.h * 0.5 + 5.2 * s,
+                14.0 * s,
+                theme::accent_fg(),
+                true,
+            );
+            self.hit_regions
+                .push((ok_r, HitTarget::FolderRenameConfirm));
+        } else {
+            let max_title_w = (pw - 110.0 * s).max(120.0 * s);
+            let tdisp = text.ellipsize(&title, max_title_w, 19.0 * s, true);
+            let tw = text.measure(&tdisp, 19.0 * s, true);
+            let tcx = px + pw * 0.5;
+            let ty = py + header_h * 0.5 + 6.6 * s;
+            let hov_title = matches!(self.hover_target, Some(HitTarget::FolderRenameStart));
+            text.draw_centered(
+                pixmap,
+                &tdisp,
+                tcx,
+                ty,
+                19.0 * s,
+                if hov_title && is_user_fid.is_some() {
+                    theme::accent()
+                } else {
+                    theme::text()
+                },
+                true,
+            );
+            if is_user_fid.is_some() {
+                text.draw(
+                    pixmap,
+                    "✎",
+                    tcx + tw * 0.5 + 8.0 * s,
+                    ty - 1.0 * s,
+                    12.5 * s,
+                    if hov_title {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    },
+                    false,
+                );
+                let title_rect = RectF {
+                    x: (tcx - tw * 0.5 - 12.0 * s).max(px + 16.0 * s),
+                    y: py + 12.0 * s,
+                    w: (tw + 44.0 * s).min(pw - 96.0 * s),
+                    h: header_h - 24.0 * s,
+                };
+                self.hit_regions
+                    .push((title_rect, HitTarget::FolderRenameStart));
+            }
+        }
+
+        fill_rect(
+            pixmap,
+            px + pad_x,
+            py + header_h - 1.0,
+            pw - pad_x * 2.0,
+            1.0,
+            theme::border_subtle(),
+        );
+
+        let inner_x = px + pad_x;
+        let inner_y = py + header_h + inner_pad_top;
+        let inner_w = (pw - pad_x * 2.0).max(80.0 * s);
+        let inner_h = (ph - header_h - pad_bot - inner_pad_top).max(60.0 * s);
+        let max_scroll = (content_h - inner_h).max(0.0);
+        let scroll_y = f_snapshot.scroll_y.clamp(0.0, max_scroll);
+        let sel = f_snapshot.selected_index.min(n - 1);
+        let icon_sz = 60.0 * s;
+        let icon_req = (icon_sz.ceil() as u32).clamp(48, 192);
+        let grid_w = cols as f32 * tile_w + (cols - 1) as f32 * gap_x;
+        let offset_x = (inner_w - grid_w) * 0.5;
+        let dragging_folder_app = self
+            .drag_app
+            .as_ref()
+            .filter(|d| d.active && d.from_folder_id.is_some());
+
+        if let Some(mut fpm) = Pixmap::new(
+            inner_w.ceil().max(1.0) as u32,
+            inner_h.ceil().max(1.0) as u32,
+        ) {
+            for (pos, &(app_idx, app)) in members.iter().enumerate() {
+                let row = pos / cols;
+                let col = pos % cols;
+                let lx = offset_x + col as f32 * (tile_w + gap_x);
+                let ly = row as f32 * (tile_h + gap_y) - scroll_y;
+                if ly + tile_h < -4.0 * s || ly > inner_h + 4.0 * s {
+                    continue;
+                }
+                let hit = match &is_user_fid {
+                    Some(fid) => HitTarget::FolderAppTile(fid.clone(), app_idx),
+                    None => HitTarget::HiddenAppTile(app_idx),
+                };
+                let is_drag_src = dragging_folder_app
+                    .map(|d| d.app_idx == app_idx)
+                    .unwrap_or(false);
+                let hovered = self.hover_target.as_ref() == Some(&hit);
+                let selected = pos == sel && !f_snapshot.renaming;
+                if hovered || selected {
+                    fill_rounded_rect(
+                        &mut fpm,
+                        lx,
+                        ly,
+                        tile_w,
+                        tile_h,
+                        14.0 * s,
+                        if selected {
+                            theme::accent_soft()
+                        } else {
+                            theme::surface_hover()
+                        },
+                    );
+                    if selected {
+                        stroke_rounded_rect(
+                            &mut fpm,
+                            lx,
+                            ly,
+                            tile_w,
+                            tile_h,
+                            14.0 * s,
+                            1.3 * s,
+                            theme::accent(),
+                        );
+                    }
+                }
+                let ix = lx + (tile_w - icon_sz) * 0.5;
+                let iy = ly + 10.0 * s;
+                if is_drag_src {
+                    fill_rounded_rect(
+                        &mut fpm,
+                        ix,
+                        iy,
+                        icon_sz,
+                        icon_sz,
+                        14.0 * s,
+                        Color::from_rgba8(255, 255, 255, 22),
+                    );
+                } else {
+                    if self.app_is_running(app, apps) {
+                        fill_rounded_rect(
+                            &mut fpm,
+                            lx + tile_w * 0.5 - 5.5 * s,
+                            ly + tile_h - 4.5 * s - 1.8 * s,
+                            11.0 * s,
+                            3.6 * s,
+                            1.8 * s,
+                            theme::accent(),
+                        );
+                    }
+                    draw_icon_or_badge(
+                        &mut fpm,
+                        icons,
+                        text,
+                        app.icon.as_deref(),
+                        &app.name,
+                        ix,
+                        iy,
+                        icon_sz,
+                        icon_req,
+                    );
+                }
+                let lines = text.wrap_two_lines(&app.name, tile_w - 14.0 * s, 12.5 * s, false);
+                for (li, line) in lines.iter().enumerate() {
+                    text.draw_centered(
+                        &mut fpm,
+                        line,
+                        lx + tile_w * 0.5,
+                        iy + icon_sz + 19.0 * s + li as f32 * 15.0 * s,
+                        12.5 * s,
+                        if is_drag_src {
+                            theme::text_muted()
+                        } else {
+                            theme::text()
+                        },
+                        false,
+                    );
+                }
+                let gy0 = (inner_y + ly).max(inner_y);
+                let gy1 = (inner_y + ly + tile_h).min(inner_y + inner_h);
+                if gy1 - gy0 > 1.0 {
+                    self.hit_regions.push((
+                        RectF {
+                            x: inner_x + lx,
+                            y: gy0,
+                            w: tile_w,
+                            h: gy1 - gy0,
+                        },
+                        hit,
+                    ));
+                }
+            }
+            pixmap.draw_pixmap(
+                inner_x.round() as i32,
+                inner_y.round() as i32,
+                fpm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+
+        if max_scroll > 1.0 {
+            let tw = 4.5 * s;
+            let tx = px + pw - tw - 8.0 * s;
+            let th = ((inner_h / content_h.max(1.0)) * inner_h).clamp(24.0 * s, inner_h * 0.8);
+            let ty = inner_y + (scroll_y / max_scroll) * (inner_h - th);
+            fill_rounded_rect(
+                pixmap,
+                tx,
+                inner_y,
+                tw,
+                inner_h,
+                tw * 0.5,
+                Color::from_rgba8(255, 255, 255, 18),
+            );
+            fill_rounded_rect(pixmap, tx, ty, tw, th, tw * 0.5, theme::text_muted());
+        }
+
+        if let Some(ref mut f) = self.open_folder {
+            f.scroll_y = scroll_y;
+            f.max_scroll_y = max_scroll;
+            f.cols = cols;
+            f.tile_h = tile_h;
+            f.row_step = tile_h + gap_y;
+            f.view_h = inner_h;
+            f.popup_rect = Some(popup_rect);
+        }
+    }
+
+    fn render_grid_context_menu(
+        &mut self,
+        pixmap: &mut Pixmap,
+        s: f32,
+        text: &mut TextRenderer,
+        apps: &AppRegistry,
+    ) {
+        let Some(menu) = self.app_menu.clone() else {
+            return;
+        };
+        let (anchor_x, anchor_y, rows): (f32, f32, Vec<(String, HitTarget, bool)>) = match menu {
+            GridContextMenu::App {
+                desktop_id,
+                is_hidden,
+                in_folder_id,
+                anchor_x,
+                anchor_y,
+            } => {
+                let is_pinned =
+                    self.dock.items.iter().any(|it| {
+                        it.pinned && it.desktop_id.as_deref() == Some(desktop_id.as_str())
+                    });
+                let is_running = apps
+                    .find_by_id(&desktop_id)
+                    .map(|a| self.app_is_running(a, apps))
+                    .unwrap_or(false);
+                let mut rows = vec![(
+                    if is_pinned {
+                        crate::i18n::tr("Открепить от панели", "Unpin from dock").to_string()
+                    } else {
+                        crate::i18n::tr("Закрепить в панели", "Pin to dock").to_string()
+                    },
+                    HitTarget::AppMenuPin(desktop_id.clone()),
+                    false,
+                )];
+                if is_running {
+                    rows.push((
+                        crate::i18n::tr("Новое окно", "New window").to_string(),
+                        HitTarget::AppMenuNewWindow(desktop_id.clone()),
+                        false,
+                    ));
+                }
+                if let Some(fid) = in_folder_id {
+                    rows.push((
+                        crate::i18n::tr("Убрать из папки", "Remove from folder").to_string(),
+                        HitTarget::AppMenuRemoveFromFolder(desktop_id.clone(), fid),
+                        false,
+                    ));
+                }
+                rows.push((
+                    if is_hidden {
+                        crate::i18n::tr("Показать приложение", "Show application").to_string()
+                    } else {
+                        crate::i18n::tr("Скрыть приложение", "Hide application").to_string()
+                    },
+                    HitTarget::AppMenuToggleHide(desktop_id),
+                    false,
+                ));
+                (anchor_x, anchor_y, rows)
+            }
+            GridContextMenu::Folder {
+                folder_id,
+                anchor_x,
+                anchor_y,
+            } => {
+                let rows = vec![
+                    (
+                        crate::i18n::tr("Открыть папку", "Open folder").to_string(),
+                        HitTarget::FolderMenuOpen(folder_id.clone()),
+                        false,
+                    ),
+                    (
+                        crate::i18n::tr("Переименовать папку", "Rename folder").to_string(),
+                        HitTarget::FolderMenuRename(folder_id.clone()),
+                        false,
+                    ),
+                    (
+                        crate::i18n::tr("Удалить папку", "Delete folder").to_string(),
+                        HitTarget::FolderMenuDelete(folder_id),
+                        true,
+                    ),
+                ];
+                (anchor_x, anchor_y, rows)
+            }
+        };
+
+        let fs = 12.5 * s;
+        let max_lbl_w = rows
+            .iter()
+            .map(|(l, _, _)| text.measure(l, fs, false))
+            .fold(0.0f32, f32::max);
+        let mw = (max_lbl_w + 38.0 * s).clamp(212.0 * s, 290.0 * s);
+        let row_h = 34.0 * s;
+        let pad_y = 6.0 * s;
+        let mh = rows.len() as f32 * row_h + pad_y * 2.0;
+        let pw = pixmap.width() as f32;
+        let ph = pixmap.height() as f32;
+        let mx = anchor_x.clamp(8.0 * s, (pw - mw - 8.0 * s).max(8.0 * s));
+        let my = anchor_y.clamp(8.0 * s, (ph - mh - 8.0 * s).max(8.0 * s));
+        draw_context_menu_box(pixmap, mx, my, mw, mh, s);
+        for (ri, (lbl, target, is_danger)) in rows.into_iter().enumerate() {
+            let ry = my + pad_y + ri as f32 * row_h;
+            let rrect = RectF {
+                x: mx + 5.0 * s,
+                y: ry,
+                w: mw - 10.0 * s,
+                h: row_h,
+            };
+            let hov = self.hover_target.as_ref() == Some(&target);
+            if hov {
+                fill_rounded_rect(
+                    pixmap,
+                    rrect.x,
+                    rrect.y,
+                    rrect.w,
+                    rrect.h,
+                    8.0 * s,
+                    if is_danger {
+                        theme::danger()
+                    } else {
+                        theme::hover_overlay()
+                    },
+                );
+            }
+            let disp = text.ellipsize(&lbl, rrect.w - 22.0 * s, fs, false);
+            let fg = if hov && is_danger {
+                theme::danger_fg()
+            } else if is_danger {
+                theme::danger()
+            } else {
+                theme::text()
+            };
+            text.draw(
+                pixmap,
+                &disp,
+                rrect.x + 12.0 * s,
+                rrect.y + rrect.h * 0.5 + fs * 0.34,
+                fs,
+                fg,
+                false,
+            );
+            self.hit_regions.push((rrect, target));
+        }
+    }
+
+    fn render_dragged_app_preview(
+        &self,
+        pixmap: &mut Pixmap,
+        s: f32,
+        text: &mut TextRenderer,
+        icons: &mut IconCache,
+        apps: &AppRegistry,
+    ) {
+        let Some(ref drag) = self.drag_app else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        let Some(app) = apps.apps().get(drag.app_idx) else {
+            return;
+        };
+        let isz = 56.0 * s;
+        let ix = drag.cur_x - isz * 0.5;
+        let iy = drag.cur_y - isz * 0.5;
+        draw_shadow_rounded_rect(pixmap, ix, iy, isz, isz, 14.0 * s, 3);
+        draw_icon_or_badge(
+            pixmap,
+            icons,
+            text,
+            app.icon.as_deref(),
+            &app.name,
+            ix,
+            iy,
+            isz,
+            (isz.ceil() as u32).clamp(48, 128),
+        );
+        let outside_folder = drag.from_folder_id.is_some()
+            && self
+                .open_folder
+                .as_ref()
+                .and_then(|f| f.popup_rect)
+                .map(|r| !r.contains(drag.cur_x, drag.cur_y))
+                .unwrap_or(false);
+        let badge = if outside_folder {
+            crate::i18n::tr("Убрать из папки", "Remove from folder")
+        } else {
+            app.name.as_str()
+        };
+        let bw = (text.measure(badge, 11.0 * s, true) + 16.0 * s).min(180.0 * s);
+        let bh = 22.0 * s;
+        let bx = drag.cur_x - bw * 0.5;
+        let by = iy + isz + 6.0 * s;
+        fill_rounded_rect(
+            pixmap,
+            bx,
+            by,
+            bw,
+            bh,
+            bh * 0.5,
+            if outside_folder {
+                theme::accent()
+            } else {
+                theme::dock_bg()
+            },
+        );
+        let bdisp = text.ellipsize(badge, bw - 12.0 * s, 11.0 * s, true);
+        text.draw_centered(
+            pixmap,
+            &bdisp,
+            drag.cur_x,
+            by + bh * 0.5 + 3.8 * s,
+            11.0 * s,
+            if outside_folder {
+                theme::accent_fg()
+            } else {
+                theme::text()
+            },
+            true,
+        );
     }
 
     fn render_search_results(
@@ -2713,5 +3718,128 @@ mod tests {
         ov.selected_index = 19;
         ov.ensure_app_grid_selected_visible();
         assert!((ov.scroll_y - 330.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn app_grid_renders_gnome_folder_popup_and_drop_target() {
+        let apps = AppRegistry::new();
+        if apps.apps().len() < 3 {
+            return;
+        }
+        let a0 = apps.apps()[0].desktop_id.clone();
+        let a1 = apps.apps()[1].desktop_id.clone();
+        let a2 = apps.apps()[2].desktop_id.clone();
+
+        let mut ov = OverviewState::new(
+            OverlayViewMode::AppGrid,
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            1.6,
+        );
+        ov.anim_progress = 1.0;
+        ov.app_folders.push(crate::config::AppFolder {
+            id: "folder-1".into(),
+            name: "Tools".into(),
+            apps: vec![a0.clone(), a1],
+        });
+
+        let mut canvas = Pixmap::new(1280, 800).unwrap();
+        let mut text = TextRenderer::new();
+        let mut icons = IconCache::new();
+        ov.render(&mut canvas, 1.0, &mut text, &mut icons, &apps);
+
+        let folder_rect = ov
+            .hit_regions
+            .iter()
+            .find(|(_, h)| matches!(h, HitTarget::AppFolder(id) if id == "folder-1"))
+            .map(|(r, _)| *r)
+            .expect("folder tile must render in root app grid");
+        assert_eq!(
+            ov.hit_test_app_drop_target(
+                folder_rect.x + folder_rect.w * 0.5,
+                folder_rect.y + folder_rect.h * 0.5,
+                &a2,
+                &apps
+            ),
+            Some(HitTarget::AppFolder("folder-1".into()))
+        );
+
+        ov.open_user_folder("folder-1".into(), false);
+        ov.render(&mut canvas, 1.0, &mut text, &mut icons, &apps);
+        let popup_rect = ov
+            .open_folder
+            .as_ref()
+            .and_then(|f| f.popup_rect)
+            .expect("open folder must render centered popup");
+        assert!(popup_rect.w >= 1280.0 * 0.60 && popup_rect.w < 1280.0);
+        assert!(popup_rect.h >= 800.0 * 0.55 && popup_rect.h < 800.0);
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::FolderBackdrop)));
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::FolderAppTile(fid, _) if fid == "folder-1")));
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::FolderRenameStart)));
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::FolderClose)));
+
+        // Inline rename mode renders confirm button
+        ov.open_folder.as_mut().unwrap().renaming = true;
+        ov.render(&mut canvas, 1.0, &mut text, &mut icons, &apps);
+        assert!(ov.is_renaming_folder());
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::FolderRenameConfirm)));
+        assert!(!ov
+            .folder_app_entries("folder-1", &apps)
+            .iter()
+            .any(|(_, a)| a.desktop_id == a2));
+        assert!(ov
+            .root_app_grid_entries(&apps)
+            .iter()
+            .any(|it| matches!(it, RootGridItem::Folder(0))));
+
+        // Root app context menu must not include Create folder / Move to folder
+        ov.close_open_folder();
+        ov.app_menu = Some(GridContextMenu::App {
+            desktop_id: a2,
+            is_hidden: false,
+            in_folder_id: None,
+            anchor_x: 300.0,
+            anchor_y: 300.0,
+        });
+        ov.render(&mut canvas, 1.0, &mut text, &mut icons, &apps);
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::AppMenuPin(_))));
+        assert!(ov
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, HitTarget::AppMenuToggleHide(_))));
+        let menu_hits = ov
+            .hit_regions
+            .iter()
+            .filter(|(_, h)| {
+                matches!(
+                    h,
+                    HitTarget::AppMenuPin(_)
+                        | HitTarget::AppMenuNewWindow(_)
+                        | HitTarget::AppMenuRemoveFromFolder(_, _)
+                        | HitTarget::AppMenuToggleHide(_)
+                )
+            })
+            .count();
+        assert_eq!(menu_hits, 2);
     }
 }

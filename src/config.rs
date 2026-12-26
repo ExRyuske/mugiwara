@@ -19,7 +19,6 @@ pub struct ShortcutsConfig {
     pub switcher_prev: String,
     pub app_switcher_next: String,
     pub app_switcher_prev: String,
-    pub ai_assistant: String,
     pub screenshot_region: String,
     pub screenshot_ocr: String,
     pub close_window: String,
@@ -37,7 +36,6 @@ impl Default for ShortcutsConfig {
             switcher_prev: "ALT + SHIFT + Tab".to_string(),
             app_switcher_next: "SUPER + Grave".to_string(),
             app_switcher_prev: "SUPER + SHIFT + Grave".to_string(),
-            ai_assistant: "SUPER + Space".to_string(),
             screenshot_region: "SUPER + SHIFT + S".to_string(),
             screenshot_ocr: "SUPER + SHIFT + T".to_string(),
             close_window: "SUPER + Q".to_string(),
@@ -75,11 +73,6 @@ impl ShortcutsConfig {
                     "Same-app windows (previous)",
                 ),
                 &self.app_switcher_prev,
-            ),
-            (
-                "ai_assistant",
-                tr("ИИ-ассистент", "AI assistant"),
-                &self.ai_assistant,
             ),
             (
                 "overview",
@@ -134,7 +127,6 @@ impl ShortcutsConfig {
             "switcher_prev" => self.switcher_prev = trimmed,
             "app_switcher_next" => self.app_switcher_next = trimmed,
             "app_switcher_prev" => self.app_switcher_prev = trimmed,
-            "ai_assistant" => self.ai_assistant = trimmed,
             "overview" => self.overview = trimmed,
             "close_window" => self.close_window = trimmed,
             "screenshot_region" => self.screenshot_region = trimmed,
@@ -252,49 +244,11 @@ impl Default for WallpaperEngineConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct AiConfig {
-    pub opencode_bin: String,
-    pub model: String,
-    pub agent: String,
-    pub attach_screenshot: bool,
-    pub computer_use_enabled: bool,
-    pub restore_cursor: bool,
-    pub screenshot_max_width: u32,
-    pub voice_enabled: bool,
-    pub wake_word_enabled: bool,
-    pub wake_words: Vec<String>,
-    pub stt_backend: String,
-    pub stt_api_url: String,
-    pub stt_api_key: String,
-    pub stt_model: String,
-    pub system_prompt: String,
-}
-
-impl Default for AiConfig {
-    fn default() -> Self {
-        Self {
-            opencode_bin: "opencode".to_string(),
-            model: String::new(),
-            agent: String::new(),
-            attach_screenshot: true,
-            computer_use_enabled: true,
-            restore_cursor: true,
-            screenshot_max_width: 1280,
-            voice_enabled: false,
-            wake_word_enabled: true,
-            wake_words: vec![
-                "hey_jarvis".to_string(),
-                "alexa".to_string(),
-                "hey_mycroft".to_string(),
-            ],
-            stt_backend: "gigaam-v4".to_string(),
-            stt_api_url: String::new(),
-            stt_api_key: String::new(),
-            stt_model: "whisper-1".to_string(),
-            system_prompt: String::new(),
-        }
-    }
+pub struct AppFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,13 +271,13 @@ pub struct Config {
     pub pinned_apps: Vec<String>,
     pub dock_pinned_initialized: bool,
     pub hidden_apps: Vec<String>,
+    pub app_folders: Vec<AppFolder>,
     pub ui_scale: Option<f32>,
     pub follow_system_theme: bool,
     pub opaque_windows: bool,
     pub focus_on_activate: bool,
     pub language: String,
     pub wallpaper_engine: WallpaperEngineConfig,
-    pub ai: AiConfig,
     pub shortcuts: ShortcutsConfig,
 }
 
@@ -347,13 +301,13 @@ impl Default for Config {
             pinned_apps: Vec::new(),
             dock_pinned_initialized: false,
             hidden_apps: Vec::new(),
+            app_folders: Vec::new(),
             ui_scale: None,
             follow_system_theme: true,
             opaque_windows: true,
             focus_on_activate: true,
             language: "auto".to_string(),
             wallpaper_engine: WallpaperEngineConfig::default(),
-            ai: AiConfig::default(),
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -488,6 +442,120 @@ impl Config {
         };
         let _ = self.save();
         hidden
+    }
+
+    pub fn create_app_folder(
+        &mut self,
+        name: impl Into<String>,
+        initial_apps: Vec<String>,
+    ) -> String {
+        let mut next_num = 1usize;
+        let id = loop {
+            let cand = format!("folder-{next_num}");
+            if !self.app_folders.iter().any(|f| f.id == cand) {
+                break cand;
+            }
+            next_num += 1;
+        };
+        let mut apps = Vec::new();
+        for raw in initial_apps {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_lowercase();
+            if apps.iter().any(|a: &String| a.to_lowercase() == low) {
+                continue;
+            }
+            for f in &mut self.app_folders {
+                f.apps.retain(|a| a.trim().to_lowercase() != low);
+            }
+            apps.push(trimmed.to_string());
+        }
+        self.app_folders.retain(|f| !f.apps.is_empty());
+        let trimmed_name = name.into().trim().to_string();
+        let final_name = if trimmed_name.is_empty() {
+            crate::i18n::tr("Новая папка", "New Folder").to_string()
+        } else {
+            trimmed_name
+        };
+        self.app_folders.push(AppFolder {
+            id: id.clone(),
+            name: final_name,
+            apps,
+        });
+        let _ = self.save();
+        id
+    }
+
+    pub fn add_app_to_folder(&mut self, folder_id: &str, desktop_id: &str) -> bool {
+        let trimmed = desktop_id.trim();
+        let low = trimmed.to_lowercase();
+        if low.is_empty() || !self.app_folders.iter().any(|f| f.id == folder_id) {
+            return false;
+        }
+        for f in &mut self.app_folders {
+            if f.id != folder_id {
+                f.apps.retain(|a| a.trim().to_lowercase() != low);
+            }
+        }
+        let mut changed = false;
+        if let Some(target) = self.app_folders.iter_mut().find(|f| f.id == folder_id) {
+            if !target.apps.iter().any(|a| a.trim().to_lowercase() == low) {
+                target.apps.push(trimmed.to_string());
+                changed = true;
+            }
+        }
+        self.app_folders
+            .retain(|f| f.id == folder_id || !f.apps.is_empty());
+        if changed {
+            let _ = self.save();
+        }
+        changed
+    }
+
+    pub fn remove_app_from_folder(&mut self, folder_id: &str, desktop_id: &str) -> bool {
+        let low = desktop_id.trim().to_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        let Some(target) = self.app_folders.iter_mut().find(|f| f.id == folder_id) else {
+            return false;
+        };
+        let before = target.apps.len();
+        target.apps.retain(|a| a.trim().to_lowercase() != low);
+        if target.apps.len() == before {
+            return false;
+        }
+        self.app_folders.retain(|f| !f.apps.is_empty());
+        let _ = self.save();
+        true
+    }
+
+    pub fn rename_app_folder(&mut self, folder_id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(target) = self.app_folders.iter_mut().find(|f| f.id == folder_id) else {
+            return false;
+        };
+        if target.name == trimmed {
+            return false;
+        }
+        target.name = trimmed.to_string();
+        let _ = self.save();
+        true
+    }
+
+    pub fn delete_app_folder(&mut self, folder_id: &str) -> bool {
+        let before = self.app_folders.len();
+        self.app_folders.retain(|f| f.id != folder_id);
+        if self.app_folders.len() == before {
+            return false;
+        }
+        let _ = self.save();
+        true
     }
 
     pub fn toggle_items(&self) -> Vec<(&'static str, &'static str, bool)> {
@@ -744,5 +812,62 @@ mod tests {
         assert!(cfg.opaque_windows);
         assert!(cfg.focus_on_activate);
         assert_eq!(cfg.pinned_apps, vec!["keep-me".to_string()]);
+    }
+
+    #[test]
+    fn app_folders_crud_and_dedup() {
+        let parsed: Config = serde_json::from_str(r#"{"double_tap_ms": 250}"#).unwrap();
+        assert!(parsed.app_folders.is_empty());
+
+        let mut cfg = Config::default();
+        let f1 = cfg.create_app_folder(
+            "Internet",
+            vec![
+                "brave.desktop".into(),
+                "BRAVE.DESKTOP".into(),
+                "firefox.desktop".into(),
+            ],
+        );
+        assert_eq!(f1, "folder-1");
+        assert_eq!(cfg.app_folders.len(), 1);
+        assert_eq!(
+            cfg.app_folders[0].apps,
+            vec!["brave.desktop", "firefox.desktop"]
+        );
+
+        let f2 = cfg.create_app_folder("System", vec!["alacritty.desktop".into()]);
+        assert_eq!(f2, "folder-2");
+        assert!(cfg.add_app_to_folder(&f2, "brave.desktop"));
+        assert_eq!(cfg.app_folders[0].apps, vec!["firefox.desktop"]);
+        assert_eq!(
+            cfg.app_folders[1].apps,
+            vec!["alacritty.desktop", "brave.desktop"]
+        );
+
+        assert!(cfg.rename_app_folder(&f1, "Web"));
+        assert_eq!(cfg.app_folders[0].name, "Web");
+        assert!(!cfg.rename_app_folder(&f1, "   "));
+
+        // Removing the last app deletes the folder automatically
+        assert!(cfg.remove_app_from_folder(&f1, "firefox.desktop"));
+        assert_eq!(cfg.app_folders.len(), 1);
+        assert_eq!(cfg.app_folders[0].id, f2);
+
+        assert!(cfg.delete_app_folder(&f2));
+        assert!(cfg.app_folders.is_empty());
+    }
+
+    #[test]
+    fn legacy_ai_config_json_ignored_cleanly() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "double_tap_ms": 350,
+                "ai": {"model": "openai/gpt-5", "voice_enabled": true},
+                "shortcuts": {"ai_assistant": "CTRL + Q", "close_window": "SUPER + W"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.double_tap_ms, 350);
+        assert_eq!(cfg.shortcuts.close_window, "SUPER + W");
     }
 }

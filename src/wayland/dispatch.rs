@@ -72,12 +72,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppState {
                 "zwlr_data_control_manager_v1" => {
                     state.wlr_data_mgr = Some(registry.bind(name, version.min(2), qh, ()));
                 }
-                "zwlr_virtual_pointer_manager_v1" => {
-                    state.vp_mgr = Some(registry.bind(name, version.min(2), qh, ()));
-                }
-                "zwp_virtual_keyboard_manager_v1" => {
-                    state.vk_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
                 _ => {}
             }
         }
@@ -148,16 +142,6 @@ impl Dispatch<wl_buffer::WlBuffer, BufferSlot> for AppState {
                 BufferSlot::Dock(idx) => {
                     if let Some(d) = &mut state.dock_surf {
                         d.buffers.release(idx);
-                    }
-                }
-                BufferSlot::AiOverlay(idx) => {
-                    if let Some(a) = &mut state.ai_overlay_surf {
-                        a.buffers.release(idx);
-                    }
-                }
-                BufferSlot::AiPrompt(idx) => {
-                    if let Some(a) = &mut state.ai_prompt_surf {
-                        a.buffers.release(idx);
                     }
                 }
                 BufferSlot::Capture => {}
@@ -261,14 +245,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
                     }
                 } else if state
-                    .ai_prompt_surf
-                    .as_ref()
-                    .map(|p| p.surface == surface)
-                    .unwrap_or(false)
-                {
-                    state.pointer_surface = PointerSurface::AiPrompt;
-                    state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
-                } else if state
                     .overlay
                     .as_ref()
                     .map(|o| o.surface == surface)
@@ -299,21 +275,37 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_active = false;
-                if let ActiveMode::Screenshot(ss) = &mut state.active_mode {
-                    if ss.set_hover(None) {
-                        state.needs_redraw = true;
-                    }
-                }
-                if state.ai_prompt_drag.is_none() {
-                    if state.pointer_surface == PointerSurface::Dock {
-                        state.dock_hovered = false;
-                        if state.dock_state.set_hover(None) {
-                            state.render_dock(qh);
+                match &mut state.active_mode {
+                    ActiveMode::Screenshot(ss) => {
+                        if ss.set_hover(None) {
+                            state.needs_redraw = true;
                         }
-                        state.dock_schedule_hide();
                     }
-                    state.pointer_surface = PointerSurface::None;
+                    ActiveMode::Settings(st) => {
+                        if st.hover.take().is_some() {
+                            state.needs_redraw = true;
+                        }
+                    }
+                    ActiveMode::Switcher(sw) => {
+                        if sw.hover.take().is_some() {
+                            state.needs_redraw = true;
+                        }
+                    }
+                    ActiveMode::Overview(ov) => {
+                        if ov.hover_target.take().is_some() {
+                            state.needs_redraw = true;
+                        }
+                    }
+                    _ => {}
                 }
+                if state.pointer_surface == PointerSurface::Dock {
+                    state.dock_hovered = false;
+                    if state.dock_state.set_hover(None) {
+                        state.render_dock(qh);
+                    }
+                    state.dock_schedule_hide();
+                }
+                state.pointer_surface = PointerSurface::None;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -322,12 +314,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             } => {
                 state.pointer_x = surface_x as f32;
                 state.pointer_y = surface_y as f32;
-                if state.pointer_surface == PointerSurface::AiPrompt
-                    || state.ai_prompt_drag.is_some()
-                {
-                    state.handle_ai_prompt_motion(surface_x as f32, surface_y as f32);
-                    return;
-                }
                 if state.pointer_surface == PointerSurface::Dock {
                     if state.dock_hovered && state.dock_target < 0.5 {
                         state.dock_reveal(qh);
@@ -358,11 +344,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 drag.active = true;
                             }
                         }
-                        if dock_dragging {
-                            state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Grabbing);
-                            if dock_drag_changed {
+                        if let Some(drag) = &mut ov.drag_app {
+                            drag.cur_x = px;
+                            drag.cur_y = py;
+                            let dx = px - drag.start_x;
+                            let dy = py - drag.start_y;
+                            if !drag.active && (dx * dx + dy * dy).sqrt() > 10.0 * scale {
+                                drag.active = true;
+                            }
+                        }
+                        let app_dragging = ov.drag_app.as_ref().map(|d| d.active).unwrap_or(false);
+                        if dock_dragging || app_dragging {
+                            if app_dragging {
+                                let target = ov.hit_test(px, py);
+                                ov.hover_target = Some(target);
+                                state.needs_redraw = true;
+                            } else if dock_drag_changed {
                                 state.needs_redraw = true;
                             }
+                            state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Grabbing);
                         } else {
                             let target = ov.hit_test(px, py);
                             let hover_changed = ov.hover_target.as_ref() != Some(&target);
@@ -373,11 +373,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 HitTarget::WindowCard(_)
                                 | HitTarget::WindowClose(_)
                                 | HitTarget::AppTile(_)
+                                | HitTarget::AppFolder(_)
+                                | HitTarget::FolderAppTile(_, _)
+                                | HitTarget::HiddenAppTile(_)
                                 | HitTarget::HiddenFolder
-                                | HitTarget::HiddenBack
+                                | HitTarget::FolderRenameConfirm
+                                | HitTarget::FolderClose
                                 | HitTarget::AppMenuPin(_)
                                 | HitTarget::AppMenuNewWindow(_)
+                                | HitTarget::AppMenuRemoveFromFolder(_, _)
                                 | HitTarget::AppMenuToggleHide(_)
+                                | HitTarget::FolderMenuOpen(_)
+                                | HitTarget::FolderMenuRename(_)
+                                | HitTarget::FolderMenuDelete(_)
                                 | HitTarget::Dock(_)
                                 | HitTarget::WorkspaceThumb(_)
                                 | HitTarget::WorkspaceCard(_)
@@ -386,11 +394,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                                 | HitTarget::SearchAppRow(_) => {
                                     wp_cursor_shape_device_v1::Shape::Pointer
                                 }
-                                HitTarget::SearchBar => wp_cursor_shape_device_v1::Shape::Text,
-                                HitTarget::Background => wp_cursor_shape_device_v1::Shape::Default,
+                                HitTarget::SearchBar | HitTarget::FolderRenameStart => {
+                                    wp_cursor_shape_device_v1::Shape::Text
+                                }
+                                HitTarget::Background
+                                | HitTarget::FolderBackdrop
+                                | HitTarget::FolderPopup => {
+                                    wp_cursor_shape_device_v1::Shape::Default
+                                }
                             };
-                            let should_redraw =
-                                hover_changed || ov.drag_window.is_some() || dock_drag_changed;
+                            let should_redraw = hover_changed
+                                || ov.drag_window.is_some()
+                                || ov.drag_app.is_some()
+                                || dock_drag_changed;
                             state.set_cursor_shape(shape);
                             if should_redraw {
                                 state.needs_redraw = true;
@@ -461,12 +477,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                             st.hover = hov.clone();
                             state.needs_redraw = true;
                         }
-                        let shape = match hov {
-                            Some(SettingsHit::AiWakeWordsField) => {
-                                wp_cursor_shape_device_v1::Shape::Text
-                            }
-                            Some(_) => wp_cursor_shape_device_v1::Shape::Pointer,
-                            None => wp_cursor_shape_device_v1::Shape::Default,
+                        let shape = if hov.is_some() {
+                            wp_cursor_shape_device_v1::Shape::Pointer
+                        } else {
+                            wp_cursor_shape_device_v1::Shape::Default
                         };
                         state.set_cursor_shape(shape);
                     }
@@ -484,12 +498,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 ..
             } => {
                 let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                if state.pointer_surface == PointerSurface::AiPrompt
-                    || state.ai_prompt_drag.is_some()
-                {
-                    state.handle_ai_prompt_button(button, pressed);
-                    return;
-                }
                 if state.pointer_surface == PointerSurface::Dock {
                     state.handle_dock_button(button, pressed, qh);
                     return;
@@ -501,30 +509,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 value,
                 ..
             } => {
-                if state.pointer_surface == PointerSurface::AiPrompt
-                    && axis == wl_pointer::Axis::VerticalScroll
-                {
-                    let ps_scale = state
-                        .ai_prompt_surf
-                        .as_ref()
-                        .map(|p| p.scale_num.max(1.0))
-                        .unwrap_or(1.0);
-                    state.ai.hud.reply_scroll_y = (state.ai.hud.reply_scroll_y
-                        + (value as f32) * 2.2 * ps_scale)
-                        .clamp(0.0, state.ai.hud.max_reply_scroll_y);
-                    state.ai_overlay_dirty = true;
-                    return;
-                }
                 if let ActiveMode::Settings(st) = &mut state.active_mode {
                     if axis == wl_pointer::Axis::VerticalScroll {
                         let ov_scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
-                        if st.model_dropdown_open {
-                            st.model_dropdown_scroll_y = (st.model_dropdown_scroll_y
-                                + (value as f32) * 2.5 * ov_scale)
-                                .clamp(0.0, st.model_dropdown_max_scroll_y);
-                        } else {
-                            st.scroll_by((value as f32) * 2.5 * ov_scale);
-                        }
+                        st.scroll_by((value as f32) * 2.5 * ov_scale);
                         state.needs_redraw = true;
                     }
                 } else if let ActiveMode::Overview(ov) = &mut state.active_mode {
@@ -533,7 +521,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         && axis == wl_pointer::Axis::VerticalScroll
                     {
                         let ov_scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
-                        ov.scroll_by((value as f32) * 2.5 * ov_scale);
+                        if let Some(ref mut f) = ov.open_folder {
+                            f.scroll_y = (f.scroll_y + (value as f32) * 2.5 * ov_scale)
+                                .clamp(0.0, f.max_scroll_y);
+                        } else {
+                            ov.scroll_by((value as f32) * 2.5 * ov_scale);
+                        }
                         state.needs_redraw = true;
                     } else if ov.mode == OverlayViewMode::Overview
                         && ov.search_query.is_empty()
@@ -633,34 +626,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                     }
                     return;
                 }
-                if state.ai.hud.prompt_open && state.ai.hud.prompt_keyboard_focused {
-                    if let Some(action) = state.kb.on_key(key, pressed) {
-                        state.handle_ai_prompt_key(action);
-                    }
-                    return;
-                }
                 if let Some(action) = state.kb.on_key(key, pressed) {
                     state.pending_actions.push(action);
                 }
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
-                state.ai_prompt_kb_focused = state
-                    .ai_prompt_surf
-                    .as_ref()
-                    .map(|p| p.surface == surface)
-                    .unwrap_or(false);
-            }
-            wl_keyboard::Event::Leave { surface, .. } => {
+            wl_keyboard::Event::Enter { .. } => {}
+            wl_keyboard::Event::Leave { .. } => {
                 state.kb.clear_held();
-                if state
-                    .ai_prompt_surf
-                    .as_ref()
-                    .map(|p| p.surface == surface)
-                    .unwrap_or(false)
-                {
-                    state.ai_prompt_kb_focused = false;
-                    state.collapse_ai_prompt_if_unfocused();
-                }
             }
             _ => {}
         }
@@ -729,38 +701,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
                         }
                         d.configured = true;
                     }
-                } else if state
-                    .ai_overlay_surf
-                    .as_ref()
-                    .map(|a| &a.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(a) = &mut state.ai_overlay_surf {
-                        if width > 0 {
-                            a.logical_w = width;
-                        }
-                        if height > 0 {
-                            a.logical_h = height;
-                        }
-                        a.configured = true;
-                    }
-                    state.ai_overlay_dirty = true;
-                } else if state
-                    .ai_prompt_surf
-                    .as_ref()
-                    .map(|a| &a.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(a) = &mut state.ai_prompt_surf {
-                        if width > 0 {
-                            a.logical_w = width;
-                        }
-                        if height > 0 {
-                            a.logical_h = height;
-                        }
-                        a.configured = true;
-                    }
-                    state.ai_overlay_dirty = true;
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
@@ -789,23 +729,6 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for AppState {
                     if let Some(d) = &mut state.dock_surf {
                         d.closed_by_compositor = true;
                     }
-                } else if state
-                    .ai_overlay_surf
-                    .as_ref()
-                    .map(|a| &a.layer == surface)
-                    .unwrap_or(false)
-                {
-                    if let Some(a) = &mut state.ai_overlay_surf {
-                        a.closed_by_compositor = true;
-                    }
-                } else if state
-                    .ai_prompt_surf
-                    .as_ref()
-                    .map(|a| &a.layer == surface)
-                    .unwrap_or(false)
-                {
-                    state.ai.hud.prompt_open = false;
-                    state.ai_prompt_surf = None;
                 }
             }
             _ => {}
@@ -838,22 +761,6 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, FracScaleTarget> for 
                         if (d.scale_num - s).abs() > 0.01 {
                             d.scale_num = s;
                             state.dock_needs_render = true;
-                        }
-                    }
-                }
-                FracScaleTarget::AiOverlay => {
-                    if let Some(a) = &mut state.ai_overlay_surf {
-                        if (a.scale_num - s).abs() > 0.01 {
-                            a.scale_num = s;
-                            state.ai_overlay_dirty = true;
-                        }
-                    }
-                }
-                FracScaleTarget::AiPrompt => {
-                    if let Some(a) = &mut state.ai_prompt_surf {
-                        if (a.scale_num - s).abs() > 0.01 {
-                            a.scale_num = s;
-                            state.ai_overlay_dirty = true;
                         }
                     }
                 }
@@ -1151,7 +1058,3 @@ delegate_noop!(AppState: ignore ext_data_control_manager_v1::ExtDataControlManag
 delegate_noop!(AppState: ignore ext_data_control_offer_v1::ExtDataControlOfferV1);
 delegate_noop!(AppState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
 delegate_noop!(AppState: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);
-delegate_noop!(AppState: ignore wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
-delegate_noop!(AppState: ignore wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
-delegate_noop!(AppState: ignore wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
-delegate_noop!(AppState: ignore wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);

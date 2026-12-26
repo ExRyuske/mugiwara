@@ -99,6 +99,7 @@ pub trait CompositorBackend {
     fn bring_window_to_top(&self, id: &str) -> Result<(), String> {
         self.focus_window(id)
     }
+    fn lower_windows_over_fullscreen(&self, _fs_window_id: &str) {}
     fn restore_minimized_window(&self, id: &str, target_workspace: &str) -> Result<(), String> {
         self.move_window_to_workspace(id, target_workspace, true)?;
         self.focus_window(id)?;

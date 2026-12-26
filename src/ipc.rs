@@ -78,25 +78,6 @@ pub enum IpcCommand {
     },
     DragEnd,
     WallpaperReload,
-    AiToggle,
-    AiAsk {
-        prompt: String,
-    },
-    AiStop,
-    AiClear,
-    AiReset,
-    AiListen {
-        mode: String,
-    },
-    AiAnnotate {
-        json: String,
-    },
-    AiTool {
-        name: String,
-        #[serde(default)]
-        args: Value,
-    },
-    AiStatus,
     Status,
     Quit,
 }

@@ -272,17 +272,83 @@ pub fn find_steam_wpe_assets_dir() -> Option<PathBuf> {
     assets.is_dir().then_some(assets)
 }
 
+pub fn detect_wayland_display() -> Option<String> {
+    if let Ok(val) = env::var("WAYLAND_DISPLAY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let runtime = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    let mut cands: Vec<String> = fs::read_dir(runtime)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    cands.sort();
+    cands.into_iter().next()
+}
+
+pub fn detect_x11_display() -> Option<String> {
+    if let Ok(val) = env::var("DISPLAY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let mut nums: Vec<u32> = fs::read_dir("/tmp/.X11-unix")
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let rest = name.strip_prefix('X')?;
+            rest.parse::<u32>().ok()
+        })
+        .collect();
+    nums.sort();
+    nums.into_iter().next().map(|n| format!(":{n}"))
+}
+
+pub fn lwe_log_path() -> PathBuf {
+    if let Some(rt) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(rt).join("strawhat-lwe.log");
+    }
+    PathBuf::from("/tmp/strawhat-lwe.log")
+}
+
 pub fn steam_wpe_config_path() -> Option<PathBuf> {
-    let cfg = find_steam_wpe_install_dir()?.join("config.json");
-    cfg.is_file().then_some(cfg)
+    let install = find_steam_wpe_install_dir()?;
+    for rel in ["config.json", "distribution/config.json"] {
+        let cfg = install.join(rel);
+        if cfg.is_file() {
+            return Some(cfg);
+        }
+    }
+    None
 }
 
 pub fn launch_steam_wpe_ui() -> Result<(), String> {
     let mut cmd = Command::new("steam");
     cmd.arg("steam://rungameid/431960")
+        .env("XDG_SESSION_TYPE", "wayland")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(wd) = detect_wayland_display() {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(disp) = detect_x11_display() {
+        cmd.env("DISPLAY", disp);
+    }
     unsafe {
         cmd.pre_exec(|| {
             let _ = rustix::process::setsid();
@@ -403,6 +469,15 @@ pub fn map_proton_path_to_linux(raw: &str, install_dir: &Path) -> Option<String>
         }
     }
 
+    let p_norm = PathBuf::from(&norm);
+    if p_norm.is_dir() {
+        return Some(norm);
+    }
+    if let Some(parent) = p_norm.parent() {
+        if parent.join("project.json").is_file() {
+            return Some(parent.to_string_lossy().to_string());
+        }
+    }
     Some(norm)
 }
 
@@ -430,7 +505,11 @@ pub fn parse_steam_wpe_config(config_path: &Path, install_dir: &Path) -> Option<
             if let Some(fps) = user.get("fps").and_then(Value::as_u64) {
                 state.fps = Some((fps as u32).clamp(1, 120));
             }
-            if let Some(vol_raw) = user.get("volume").and_then(Value::as_f64) {
+            if let Some(vol_raw) = user
+                .get("volume")
+                .or_else(|| user.get("mastervolume"))
+                .and_then(Value::as_f64)
+            {
                 let pct = if vol_raw > 0.0 && vol_raw <= 1.0 {
                     (vol_raw * 100.0).round() as u32
                 } else {
@@ -512,19 +591,41 @@ pub fn parse_steam_wpe_config(config_path: &Path, install_dir: &Path) -> Option<
                 continue;
             };
             if let Some(props) = proj_val.get("properties").and_then(Value::as_object) {
-                let mut map = BTreeMap::new();
+                let entry = state.properties.entry(bg_id).or_default();
                 for (k, v) in props {
                     let s = value_to_compact_string(v);
                     if !s.is_empty() {
-                        map.insert(k.clone(), s);
+                        entry.insert(k.clone(), s);
                     }
-                }
-                if !map.is_empty() {
-                    state.properties.insert(bg_id, map);
                 }
             }
         }
     }
+
+    if let Some(wprops) = profile.get("wproperties").and_then(Value::as_object) {
+        for (proj_path, proj_val) in wprops {
+            let Some(bg_id) = map_proton_path_to_linux(proj_path, install_dir) else {
+                continue;
+            };
+            let props_obj = proj_val
+                .get("properties")
+                .and_then(Value::as_object)
+                .or_else(|| proj_val.as_object());
+            if let Some(props) = props_obj {
+                let entry = state.properties.entry(bg_id).or_default();
+                for (k, v) in props {
+                    if k == "properties" {
+                        continue;
+                    }
+                    let s = value_to_compact_string(v);
+                    if !s.is_empty() {
+                        entry.insert(k.clone(), s);
+                    }
+                }
+            }
+        }
+    }
+    state.properties.retain(|_, m| !m.is_empty());
 
     Some(state)
 }
@@ -659,6 +760,16 @@ pub fn find_item(id_or_path: &str) -> Option<WpeItem> {
         if cand.is_dir() {
             if let Some(item) = parse_project_dir(&cand) {
                 return Some(item);
+            }
+        }
+    }
+    if let Some(install) = find_steam_wpe_install_dir() {
+        for sub in ["projects/defaultprojects", "projects/myprojects"] {
+            let cand = install.join(sub).join(trimmed);
+            if cand.is_dir() {
+                if let Some(item) = parse_project_dir(&cand) {
+                    return Some(item);
+                }
             }
         }
     }
@@ -884,13 +995,79 @@ pub fn extract_hd_frame_if_video(item: &WpeItem) -> Option<PathBuf> {
     }
 }
 
+pub fn find_running_lwe_pids() -> Vec<i32> {
+    let my_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 || pid == my_pid {
+            continue;
+        }
+        let mut matched = false;
+        if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
+            if let Some(first) = bytes.split(|&b| b == 0).find(|s| !s.is_empty()) {
+                let argv0 = String::from_utf8_lossy(first);
+                let name = Path::new(argv0.as_ref())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(argv0.as_ref());
+                if name == "linux-wallpaperengine" {
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
+                if exe.file_name().and_then(|s| s.to_str()) == Some("linux-wallpaperengine") {
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+pub fn is_running() -> bool {
+    !find_running_lwe_pids().is_empty()
+}
+
 pub fn stop_wallpaper() -> Result<(), String> {
-    let _ = Command::new("pkill")
-        .args(["-x", "linux-wallpaperengine"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    use rustix::process::{kill_process, Pid, Signal};
+    let pids = find_running_lwe_pids();
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for &raw_pid in &pids {
+        if let Some(pid) = Pid::from_raw(raw_pid) {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+    }
+    for _ in 0..6 {
+        std::thread::sleep(Duration::from_millis(50));
+        if find_running_lwe_pids().is_empty() {
+            return Ok(());
+        }
+    }
+    for raw_pid in find_running_lwe_pids() {
+        if let Some(pid) = Pid::from_raw(raw_pid) {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
     Ok(())
 }
 
@@ -948,8 +1125,7 @@ pub fn build_lwe_args(
         args.push("--volume".to_string());
         args.push(volume.clamp(0, 100).to_string());
     }
-    args.push("--scaling".to_string());
-    args.push(normalize_wpe_scaling(scaling).to_string());
+    let norm_scaling = normalize_wpe_scaling(scaling);
     if !pause_on_fullscreen {
         args.push("--no-fullscreen-pause".to_string());
     }
@@ -965,6 +1141,8 @@ pub fn build_lwe_args(
     if monitors.is_empty() {
         args.push("--bg".to_string());
         args.push(target);
+        args.push("--scaling".to_string());
+        args.push(norm_scaling.to_string());
     } else {
         for (idx, mon) in monitors.iter().enumerate() {
             if !mon.is_empty() {
@@ -980,6 +1158,8 @@ pub fn build_lwe_args(
                 args.push(mon.clone());
                 args.push("--bg".to_string());
                 args.push(mon_target);
+                args.push("--scaling".to_string());
+                args.push(norm_scaling.to_string());
             }
         }
     }
@@ -1028,20 +1208,69 @@ pub fn apply_wallpaper_plan(
         extra_args,
         assets.as_deref(),
     );
+    let log_path = lwe_log_path();
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let stdout_file = fs::File::create(&log_path).ok();
+    let stderr_file = stdout_file.as_ref().and_then(|f| f.try_clone().ok());
+
     let mut cmd = Command::new("linux-wallpaperengine");
-    cmd.args(&args);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args(&args)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .stdin(Stdio::null());
+    if let Some(wd) = detect_wayland_display() {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(disp) = detect_x11_display() {
+        cmd.env("DISPLAY", disp);
+    }
+    if let Some(f) = stdout_file {
+        cmd.stdout(Stdio::from(f));
+    } else {
+        cmd.stdout(Stdio::null());
+    }
+    if let Some(f) = stderr_file {
+        cmd.stderr(Stdio::from(f));
+    } else {
+        cmd.stderr(Stdio::null());
+    }
     unsafe {
         cmd.pre_exec(|| {
             let _ = rustix::process::setsid();
             Ok(())
         });
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch linux-wallpaperengine: {e}"))?;
+    for _ in 0..7 {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Ok(Some(status)) = child.try_wait() {
+            let detail = fs::read_to_string(&log_path)
+                .ok()
+                .and_then(|s| {
+                    let lines: Vec<&str> = s
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with("Running with:"))
+                        .collect();
+                    lines
+                        .last()
+                        .map(|l| l.chars().take(180).collect::<String>())
+                })
+                .unwrap_or_default();
+            if detail.is_empty() {
+                return Err(format!(
+                    "linux-wallpaperengine exited immediately ({status}); see {}",
+                    log_path.display()
+                ));
+            }
+            return Err(format!(
+                "linux-wallpaperengine exited immediately ({status}): {detail}"
+            ));
+        }
+    }
     Ok(child.id())
 }
 
@@ -1182,8 +1411,6 @@ mod tests {
                 "60",
                 "--volume",
                 "40",
-                "--scaling",
-                "fit",
                 "--no-fullscreen-pause",
                 "--set-property",
                 "rain=1",
@@ -1191,10 +1418,14 @@ mod tests {
                 "DP-1",
                 "--bg",
                 "111",
+                "--scaling",
+                "fit",
                 "--screen-root",
                 "HDMI-A-1",
                 "--bg",
                 "222",
+                "--scaling",
+                "fit",
                 "--clamping",
                 "clamp",
             ]
@@ -1219,10 +1450,10 @@ mod tests {
                 "--fps",
                 "30",
                 "--silent",
+                "--bg",
+                "333",
                 "--scaling",
                 "fill",
-                "--bg",
-                "333"
             ]
         );
     }
@@ -1271,6 +1502,11 @@ mod tests {
                         "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/2918273645/project.json": {
                             "properties": { "rain": true, "speed": 2.0 }
                         }
+                    },
+                    "wproperties": {
+                        "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/111222333/project.json": {
+                            "theme": "dark"
+                        }
                     }
                 }
             }"#,
@@ -1298,6 +1534,24 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+        assert_eq!(
+            st.properties
+                .get("111222333")
+                .and_then(|m| m.get("theme"))
+                .map(String::as_str),
+            Some("dark")
+        );
         let _ = fs::remove_file(&tmp);
+
+        let proj_dir = env::temp_dir().join(format!("strawhat-wpe-proj-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj_dir);
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(proj_dir.join("project.json"), "{}").unwrap();
+        let scene_file = proj_dir.join("scene.json").to_string_lossy().to_string();
+        assert_eq!(
+            map_proton_path_to_linux(&scene_file, &install),
+            Some(proj_dir.to_string_lossy().to_string())
+        );
+        let _ = fs::remove_dir_all(&proj_dir);
     }
 }

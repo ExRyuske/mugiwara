@@ -6,16 +6,13 @@ use crate::ui::draw::{
 };
 use crate::ui::overview::{ease_out_quart, RectF};
 use crate::wallpaper_engine::{self, SteamWpeState};
-use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
-};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
     Shortcuts,
     Wallpapers,
-    Assistant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,20 +26,9 @@ pub enum SettingsHit {
     WpeSyncNow,
     WpeStop,
     WpeToggleSteamSync,
-    AiModelDropdown,
-    AiSelectModel(String),
-    AiWakeWordsField,
-    AiToggle(String),
-    AiOpenPrompt,
-    AiOpenOpenCode,
-    AiResetChat,
-    AiInstallGigaAm,
-    AiClearScreen,
     ResetDefaults,
     Done,
 }
-
-type OpenCodeFetchResult = (Option<String>, Result<Vec<String>, String>);
 
 pub struct SettingsState {
     pub tab: SettingsTab,
@@ -58,21 +44,10 @@ pub struct SettingsState {
     pub wpe_loaded: bool,
     pub wpe_steam_ui_available: bool,
     pub wpe_engine_cli_available: bool,
+    pub wpe_running: bool,
+    pub wpe_has_config: bool,
+    pub wpe_workshop_count: usize,
     pub wpe_steam_state: Option<SteamWpeState>,
-    pub opencode_version: Option<String>,
-    pub opencode_checked: bool,
-    pub opencode_models: Vec<String>,
-    pub opencode_models_loading: bool,
-    pub opencode_models_err: Option<String>,
-    pub model_dropdown_open: bool,
-    pub model_dropdown_scroll_y: f32,
-    pub model_dropdown_max_scroll_y: f32,
-    pub model_dropdown_rect: Option<RectF>,
-    pub wake_field_focused: bool,
-    pub wake_field_all_selected: bool,
-    pub caret_visible: bool,
-    pub wake_words_draft: String,
-    opencode_fetch_rx: Option<std::sync::mpsc::Receiver<OpenCodeFetchResult>>,
 }
 
 impl SettingsState {
@@ -91,81 +66,11 @@ impl SettingsState {
             wpe_loaded: false,
             wpe_steam_ui_available: false,
             wpe_engine_cli_available: false,
+            wpe_running: false,
+            wpe_has_config: false,
+            wpe_workshop_count: 0,
             wpe_steam_state: None,
-            opencode_version: None,
-            opencode_checked: false,
-            opencode_models: Vec::new(),
-            opencode_models_loading: false,
-            opencode_models_err: None,
-            model_dropdown_open: false,
-            model_dropdown_scroll_y: 0.0,
-            model_dropdown_max_scroll_y: 0.0,
-            model_dropdown_rect: None,
-            wake_field_focused: false,
-            wake_field_all_selected: false,
-            caret_visible: true,
-            wake_words_draft: String::new(),
-            opencode_fetch_rx: None,
         }
-    }
-
-    pub fn ensure_opencode_loaded(&mut self, config: &Config) {
-        if !self.opencode_checked && !self.opencode_models_loading {
-            self.start_opencode_fetch(config);
-        }
-    }
-
-    pub fn start_opencode_fetch(&mut self, config: &Config) {
-        let ai_cfg = config.ai.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.opencode_fetch_rx = Some(rx);
-        self.opencode_models_loading = true;
-        self.opencode_models_err = None;
-        std::thread::spawn(move || {
-            let ver = crate::ai::opencode::opencode_version(&ai_cfg.opencode_bin);
-            let models = if ver.is_some() {
-                crate::ai::opencode::list_opencode_models(&ai_cfg)
-            } else {
-                Err(tr("OpenCode не установлен", "OpenCode not installed").to_string())
-            };
-            let _ = tx.send((ver, models));
-        });
-    }
-
-    pub fn poll_opencode_fetch(&mut self) -> bool {
-        let Some(rx) = self.opencode_fetch_rx.take() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok((ver, models_res)) => {
-                self.opencode_version = ver;
-                self.opencode_checked = true;
-                self.opencode_models_loading = false;
-                match models_res {
-                    Ok(models) => {
-                        self.opencode_models = models;
-                        self.opencode_models_err = None;
-                    }
-                    Err(err) => {
-                        self.opencode_models_err = Some(err);
-                    }
-                }
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.opencode_fetch_rx = Some(rx);
-                false
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.opencode_checked = true;
-                self.opencode_models_loading = false;
-                false
-            }
-        }
-    }
-
-    pub fn is_opencode_loading(&self) -> bool {
-        self.opencode_fetch_rx.is_some()
     }
 
     pub fn ensure_wpe_loaded(&mut self) {
@@ -176,12 +81,21 @@ impl SettingsState {
 
     pub fn refresh_wpe(&mut self) {
         self.wpe_engine_cli_available = wallpaper_engine::is_installed();
+        self.wpe_running = wallpaper_engine::is_running();
+        self.wpe_workshop_count = wallpaper_engine::discover_workshop_items().len();
         if let Some(install) = wallpaper_engine::find_steam_wpe_install_dir() {
             self.wpe_steam_ui_available = true;
-            let cfg_path = install.join("config.json");
-            self.wpe_steam_state = wallpaper_engine::parse_steam_wpe_config(&cfg_path, &install);
+            if let Some(cfg_path) = wallpaper_engine::steam_wpe_config_path() {
+                self.wpe_has_config = true;
+                self.wpe_steam_state =
+                    wallpaper_engine::parse_steam_wpe_config(&cfg_path, &install);
+            } else {
+                self.wpe_has_config = false;
+                self.wpe_steam_state = None;
+            }
         } else {
             self.wpe_steam_ui_available = false;
+            self.wpe_has_config = false;
             self.wpe_steam_state = None;
         }
         self.wpe_loaded = true;
@@ -191,11 +105,6 @@ impl SettingsState {
         if self.tab != tab {
             self.tab = tab;
             self.recording_id = None;
-            self.model_dropdown_open = false;
-            self.model_dropdown_scroll_y = 0.0;
-            self.model_dropdown_rect = None;
-            self.wake_field_focused = false;
-            self.wake_field_all_selected = false;
             self.selected_idx = 0;
             self.scroll_y = 0.0;
             self.status_msg = None;
@@ -211,9 +120,6 @@ impl SettingsState {
     }
 
     pub fn start_recording(&mut self, id: String) {
-        self.model_dropdown_open = false;
-        self.wake_field_focused = false;
-        self.wake_field_all_selected = false;
         self.recording_id = Some(id);
         self.status_msg = None;
     }
@@ -249,11 +155,7 @@ impl SettingsState {
         if self.tab == SettingsTab::Wallpapers {
             self.ensure_wpe_loaded();
         }
-        if self.tab == SettingsTab::Assistant {
-            self.ensure_opencode_loaded(config);
-        }
         self.hit_regions.clear();
-        self.model_dropdown_rect = None;
         let sw = pixmap.width() as f32;
         let sh = pixmap.height() as f32;
         let s = scale.max(1.0);
@@ -409,7 +311,6 @@ impl SettingsState {
             (SettingsTab::General, tr("Общие", "General")),
             (SettingsTab::Shortcuts, tr("Горячие клавиши", "Shortcuts")),
             (SettingsTab::Wallpapers, tr("Обои", "Wallpapers")),
-            (SettingsTab::Assistant, tr("ИИ-ассистент", "AI Assistant")),
         ];
         let seg_w = (tray_w - tray_pad * 2.0) / tabs.len() as f32;
         let seg_h = tray_h - tray_pad * 2.0;
@@ -503,7 +404,6 @@ impl SettingsState {
         };
 
         // Pixel-perfect offscreen viewport clipping: rows can NEVER bleed into tabs or footer!
-        let mut model_dropdown_anchor: Option<RectF> = None;
         let cw = list_w.ceil().max(1.0) as u32;
         let ch = list_h.ceil().max(1.0) as u32;
         if let Some(mut content_pm) = Pixmap::new(cw, ch) {
@@ -537,19 +437,6 @@ impl SettingsState {
                 }
                 SettingsTab::Wallpapers => {
                     self.render_wallpapers_tab(
-                        &mut content_pm,
-                        ps,
-                        eff_w,
-                        list_x,
-                        list_top,
-                        list_h,
-                        sy,
-                        text,
-                        config,
-                    );
-                }
-                SettingsTab::Assistant => {
-                    model_dropdown_anchor = self.render_assistant_tab(
                         &mut content_pm,
                         ps,
                         eff_w,
@@ -696,20 +583,16 @@ impl SettingsState {
                 false,
             );
         }
-
-        if let Some(anchor) = model_dropdown_anchor {
-            self.render_model_dropdown_popup(pixmap, ps, py, ph, anchor, text, config);
-        }
     }
 
     fn measure_tab_height(&self, ps: f32, config: &Config) -> f32 {
-        let row_h = 46.0 * ps;
-        let gap = 7.0 * ps;
+        let row_h = 42.0 * ps;
+        let gap = 6.0 * ps;
         match self.tab {
             SettingsTab::General => {
                 // Language + 8 toggles = 9 rows
                 let n = 1 + config.toggle_items().len();
-                n as f32 * row_h + n.saturating_sub(1) as f32 * gap + 6.0 * ps
+                n as f32 * row_h + n.saturating_sub(1) as f32 * gap + 4.0 * ps
             }
             SettingsTab::Shortcuts => {
                 let n = config.shortcuts.entries().len();
@@ -717,18 +600,6 @@ impl SettingsState {
             }
             SettingsTab::Wallpapers => {
                 112.0 * ps + 10.0 * ps + 38.0 * ps + 10.0 * ps + row_h + 34.0 * ps
-            }
-            SettingsTab::Assistant => {
-                // OpenCode status card + Model dropdown + 4 toggles + Wake words + 2 button rows
-                76.0 * ps
-                    + 10.0 * ps
-                    + (row_h + gap)
-                    + 4.0 * (row_h + gap)
-                    + (row_h + 12.0 * ps)
-                    + 36.0 * ps
-                    + 8.0 * ps
-                    + 34.0 * ps
-                    + 8.0 * ps
             }
         }
     }
@@ -746,8 +617,8 @@ impl SettingsState {
         text: &mut TextRenderer,
         config: &Config,
     ) {
-        let row_h = 46.0 * ps;
-        let gap = 7.0 * ps;
+        let row_h = 42.0 * ps;
+        let gap = 6.0 * ps;
         let toggles = config.toggle_items();
         let find_toggle = |id: &str| {
             toggles
@@ -802,7 +673,7 @@ impl SettingsState {
         text: &mut TextRenderer,
         config: &Config,
     ) {
-        let row_h = 46.0 * ps;
+        let row_h = 42.0 * ps;
         let r = RectF {
             x: 0.0,
             y,
@@ -939,8 +810,8 @@ impl SettingsState {
         text: &mut TextRenderer,
         config: &Config,
     ) {
-        let row_h = 46.0 * ps;
-        let gap = 7.0 * ps;
+        let row_h = 42.0 * ps;
+        let gap = 6.0 * ps;
         text.draw(
             pm,
             tr(
@@ -1082,7 +953,7 @@ impl SettingsState {
         text: &mut TextRenderer,
         config: &Config,
     ) {
-        let row_h = 46.0 * ps;
+        let row_h = 42.0 * ps;
 
         // Status card showing live values read straight from Steam WE config.json
         let card_h = 112.0 * ps;
@@ -1125,19 +996,29 @@ impl SettingsState {
             dot_col,
         );
         let st_title = if self.wpe_steam_ui_available {
-            tr(
-                "Steam Wallpaper Engine найден",
-                "Steam Wallpaper Engine detected",
-            )
+            if self.wpe_workshop_count > 0 {
+                format!(
+                    "Steam Wallpaper Engine · {} {}",
+                    self.wpe_workshop_count,
+                    tr("обоев", "items")
+                )
+            } else {
+                tr(
+                    "Steam Wallpaper Engine найден",
+                    "Steam Wallpaper Engine detected",
+                )
+                .to_string()
+            }
         } else {
             tr(
                 "Steam Wallpaper Engine не установлен",
                 "Steam Wallpaper Engine not found",
             )
+            .to_string()
         };
         text.draw(
             pm,
-            st_title,
+            &st_title,
             card.x + 30.0 * ps,
             card.y + 24.5 * ps,
             13.0 * ps,
@@ -1145,7 +1026,12 @@ impl SettingsState {
             true,
         );
 
-        let cli_badge = if self.wpe_engine_cli_available {
+        let cli_badge = if self.wpe_running {
+            tr(
+                "linux-wallpaperengine: работает",
+                "linux-wallpaperengine: running",
+            )
+        } else if self.wpe_engine_cli_available {
             tr("linux-wallpaperengine: OK", "linux-wallpaperengine: OK")
         } else {
             tr(
@@ -1169,7 +1055,11 @@ impl SettingsState {
             card.x + card.w - bw * 0.5 - 12.0 * ps,
             card.y + 23.5 * ps,
             10.5 * ps,
-            theme::text_muted(),
+            if self.wpe_running {
+                Color::from_rgba8(64, 212, 134, 255)
+            } else {
+                theme::text_muted()
+            },
             false,
         );
 
@@ -1326,15 +1216,20 @@ impl SettingsState {
         );
         y += row_h + 12.0 * ps;
 
-        let note = if self.wpe_engine_cli_available {
-            tr(
-                "Рендеринг через linux-wallpaperengine. Обои, FPS, громкость, масштаб и сцены настраиваются в Steam Wallpaper Engine.",
-                "Rendered via linux-wallpaperengine. Wallpapers, FPS, audio, scaling, and scene properties are read from Steam Wallpaper Engine.",
-            )
-        } else {
+        let note = if !self.wpe_engine_cli_available {
             tr(
                 "Установите linux-wallpaperengine командой: strawhat wallpaper install-engine",
                 "Install linux-wallpaperengine via: strawhat wallpaper install-engine",
+            )
+        } else if self.wpe_steam_ui_available && !self.wpe_has_config && !self.wpe_running {
+            tr(
+                "Откройте Wallpaper Engine, выберите обои — strawhat подхватит config.json и запустит фон через linux-wallpaperengine.",
+                "Open Wallpaper Engine and pick a wallpaper — strawhat will read config.json and start linux-wallpaperengine.",
+            )
+        } else {
+            tr(
+                "Рендеринг через linux-wallpaperengine. Обои, FPS, громкость, масштаб и сцены настраиваются в Steam Wallpaper Engine.",
+                "Rendered via linux-wallpaperengine. Wallpapers, FPS, audio, scaling, and scene properties are read from Steam Wallpaper Engine.",
             )
         };
         let ndisp = text.ellipsize(note, eff_w - 8.0 * ps, 11.2 * ps, false);
@@ -1347,535 +1242,6 @@ impl SettingsState {
             theme::text_muted(),
             false,
         );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_assistant_tab(
-        &mut self,
-        pm: &mut Pixmap,
-        ps: f32,
-        eff_w: f32,
-        list_x: f32,
-        list_top: f32,
-        list_h: f32,
-        mut y: f32,
-        text: &mut TextRenderer,
-        config: &Config,
-    ) -> Option<RectF> {
-        let mut dropdown_anchor = None;
-        let row_h = 46.0 * ps;
-        let gap = 7.0 * ps;
-
-        // OpenCode backend status card
-        let card_h = 76.0 * ps;
-        let card = RectF {
-            x: 0.0,
-            y,
-            w: eff_w,
-            h: card_h,
-        };
-        fill_rounded_rect(
-            pm,
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            12.0 * ps,
-            theme::surface(),
-        );
-        stroke_rounded_rect(
-            pm,
-            card.x,
-            card.y,
-            card.w,
-            card.h,
-            12.0 * ps,
-            1.0 * ps,
-            theme::border_subtle(),
-        );
-
-        let oc_ok = self.opencode_version.is_some();
-        let dot_col = if oc_ok {
-            Color::from_rgba8(64, 212, 134, 255)
-        } else {
-            theme::danger()
-        };
-        draw_circle(
-            pm,
-            card.x + 18.0 * ps,
-            card.y + 22.0 * ps,
-            4.5 * ps,
-            dot_col,
-        );
-        let oc_title = match &self.opencode_version {
-            Some(ver) => {
-                let clean = ver
-                    .strip_prefix("opencode ")
-                    .or_else(|| ver.strip_prefix("OpenCode "))
-                    .unwrap_or(ver);
-                format!("OpenCode {clean}")
-            }
-            None => tr("OpenCode не установлен", "OpenCode not installed").to_string(),
-        };
-        text.draw(
-            pm,
-            &oc_title,
-            card.x + 30.0 * ps,
-            card.y + 26.5 * ps,
-            13.0 * ps,
-            theme::text(),
-            true,
-        );
-        let sid = crate::ai::opencode::load_session_id().unwrap_or_else(|| "—".to_string());
-        let badge = format!(
-            "MCP: strawhat · session: {}",
-            sid.chars().take(18).collect::<String>()
-        );
-        let bw = text.measure(&badge, 10.0 * ps, false) + 14.0 * ps;
-        fill_rounded_rect(
-            pm,
-            card.x + card.w - bw - 12.0 * ps,
-            card.y + 12.0 * ps,
-            bw,
-            20.0 * ps,
-            10.0 * ps,
-            theme::card_bg(),
-        );
-        text.draw_centered(
-            pm,
-            &badge,
-            card.x + card.w - bw * 0.5 - 12.0 * ps,
-            card.y + 25.5 * ps,
-            10.0 * ps,
-            theme::text_muted(),
-            false,
-        );
-        let sub = if oc_ok {
-            tr(
-                "Все модели, ключи, авторизация и история хранятся в OpenCode (единая скрытая сессия).",
-                "Models, keys, auth, and conversation history are managed by OpenCode (single hidden session).",
-            )
-        } else {
-            tr(
-                "Установите OpenCode: sudo pacman -S opencode (или https://opencode.ai)",
-                "Install OpenCode: sudo pacman -S opencode (or https://opencode.ai)",
-            )
-        };
-        let sub_disp = text.ellipsize(sub, card.w - 28.0 * ps, 11.0 * ps, false);
-        text.draw(
-            pm,
-            &sub_disp,
-            card.x + 14.0 * ps,
-            card.y + 56.0 * ps,
-            11.0 * ps,
-            theme::text_muted(),
-            false,
-        );
-        y += card_h + 10.0 * ps;
-
-        // OpenCode model droplist (auto-fetched from `opencode models`)
-        let r_model = RectF {
-            x: 0.0,
-            y,
-            w: eff_w,
-            h: row_h,
-        };
-        let sel_label =
-            if let Some(m) = crate::ai::opencode::valid_opencode_model_arg(&config.ai.model) {
-                m.to_string()
-            } else if self.opencode_models_loading && self.opencode_models.is_empty() {
-                tr("Загрузка моделей…", "Loading models…").to_string()
-            } else {
-                tr("По умолчанию (OpenCode)", "Default (OpenCode)").to_string()
-            };
-        let m_hov = matches!(self.hover, Some(SettingsHit::AiModelDropdown));
-        let m_trig = draw_dropdown_row(
-            pm,
-            ps,
-            r_model,
-            tr("Модель OpenCode", "OpenCode model"),
-            &sel_label,
-            self.model_dropdown_open,
-            m_hov,
-            text,
-        );
-        push_clipped_hit(
-            &mut self.hit_regions,
-            list_x,
-            list_top,
-            list_h,
-            m_trig,
-            SettingsHit::AiModelDropdown,
-        );
-        if self.model_dropdown_open {
-            dropdown_anchor = Some(RectF {
-                x: list_x + m_trig.x,
-                y: list_top + m_trig.y,
-                w: m_trig.w,
-                h: m_trig.h,
-            });
-        }
-        y += row_h + gap;
-
-        for (id, lbl, on) in [
-            (
-                "computer_use_enabled",
-                tr(
-                    "Управление мышью и клавиатурой (MCP strawhat)",
-                    "Virtual mouse & keyboard (MCP strawhat)",
-                ),
-                config.ai.computer_use_enabled,
-            ),
-            (
-                "restore_cursor",
-                tr(
-                    "Возвращать мой курсор после действий ИИ",
-                    "Restore my cursor after AI actions",
-                ),
-                config.ai.restore_cursor,
-            ),
-            (
-                "voice_enabled",
-                tr(
-                    "Голосовой режим (GigaAM v4 + GigaAM-VAD)",
-                    "Voice listening (GigaAM v4 + GigaAM-VAD)",
-                ),
-                config.ai.voice_enabled,
-            ),
-            (
-                "wake_word_enabled",
-                tr(
-                    "Активация по ключевому слову (openWakeWord)",
-                    "Wake word activation (openWakeWord)",
-                ),
-                config.ai.wake_word_enabled,
-            ),
-        ] {
-            let r = RectF {
-                x: 0.0,
-                y,
-                w: eff_w,
-                h: row_h,
-            };
-            let hit = SettingsHit::AiToggle(id.to_string());
-            let hov = self.hover.as_ref() == Some(&hit);
-            draw_toggle_card(pm, ps, r, lbl, on, hov, false, text);
-            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, r, hit);
-            y += row_h + gap;
-        }
-        let wake_joined = config.ai.wake_words.join(", ");
-        let wake_val = if self.wake_field_focused {
-            self.wake_words_draft.as_str()
-        } else {
-            wake_joined.as_str()
-        };
-        let r_wake = RectF {
-            x: 0.0,
-            y,
-            w: eff_w,
-            h: row_h,
-        };
-        let wake_hov = matches!(self.hover, Some(SettingsHit::AiWakeWordsField));
-        let wake_in = draw_text_field_row(
-            pm,
-            ps,
-            r_wake,
-            tr("Wake words", "Wake words"),
-            wake_val,
-            "hey_jarvis, alexa, hey_mycroft, /path/model.onnx",
-            self.wake_field_focused,
-            wake_hov,
-            self.wake_field_all_selected && self.wake_field_focused,
-            self.caret_visible,
-            text,
-        );
-        push_clipped_hit(
-            &mut self.hit_regions,
-            list_x,
-            list_top,
-            list_h,
-            wake_in,
-            SettingsHit::AiWakeWordsField,
-        );
-        y += row_h + 12.0 * ps;
-
-        // Row 1: Open AI / Open OpenCode TUI / Reset conversation
-        let btn_h = 36.0 * ps;
-        let bgap = 8.0 * ps;
-        let bw3 = (eff_w - bgap * 2.0) / 3.0;
-        for (i, (lbl, hit, accent)) in [
-            (
-                tr("Открыть строку ИИ", "Open AI Bar"),
-                SettingsHit::AiOpenPrompt,
-                true,
-            ),
-            (
-                tr("Открыть OpenCode", "Open OpenCode"),
-                SettingsHit::AiOpenOpenCode,
-                false,
-            ),
-            (
-                tr("Новый диалог", "New conversation"),
-                SettingsHit::AiResetChat,
-                false,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let br = RectF {
-                x: i as f32 * (bw3 + bgap),
-                y,
-                w: bw3,
-                h: btn_h,
-            };
-            let hov = self.hover.as_ref() == Some(&hit);
-            draw_action_button(pm, ps, br, lbl, accent, false, hov, text);
-            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, br, hit);
-        }
-        y += btn_h + 8.0 * ps;
-
-        // Row 2: Voice stack + Clear overlay
-        let bw2 = (eff_w - bgap) / 2.0;
-        let giga_lbl = if crate::ai::voice::is_gigaam_installed()
-            && crate::ai::voice::is_gigaam_vad_installed()
-        {
-            tr("GigaAM v4 + VAD готовы", "GigaAM v4 + VAD Ready")
-        } else {
-            tr("Установить GigaAM v4 + VAD", "Install GigaAM v4 + VAD")
-        };
-        for (i, (lbl, hit)) in [
-            (giga_lbl, SettingsHit::AiInstallGigaAm),
-            (
-                tr("Очистить экран", "Clear Screen"),
-                SettingsHit::AiClearScreen,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let br = RectF {
-                x: i as f32 * (bw2 + bgap),
-                y,
-                w: bw2,
-                h: 34.0 * ps,
-            };
-            let hov = self.hover.as_ref() == Some(&hit);
-            draw_action_button(pm, ps, br, lbl, false, false, hov, text);
-            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, br, hit);
-        }
-        dropdown_anchor
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_model_dropdown_popup(
-        &mut self,
-        pixmap: &mut Pixmap,
-        ps: f32,
-        panel_y: f32,
-        panel_h: f32,
-        anchor: RectF,
-        text: &mut TextRenderer,
-        config: &Config,
-    ) {
-        let active_valid = crate::ai::opencode::valid_opencode_model_arg(&config.ai.model);
-        let mut items: Vec<(String, String, bool)> = vec![(
-            String::new(),
-            tr("По умолчанию (OpenCode)", "Default (OpenCode)").to_string(),
-            active_valid.is_none(),
-        )];
-        for m in &self.opencode_models {
-            items.push((m.clone(), m.clone(), active_valid == Some(m.as_str())));
-        }
-        if let Some(cur) = active_valid {
-            if !self.opencode_models.iter().any(|m| m == cur) {
-                items.push((cur.to_string(), cur.to_string(), true));
-            }
-        }
-
-        let item_h = 30.0 * ps;
-        let pad = 5.0 * ps;
-        let notice_h = if self.opencode_models.is_empty()
-            && (self.opencode_models_loading || self.opencode_models_err.is_some())
-        {
-            26.0 * ps
-        } else {
-            0.0
-        };
-        let total_content_h = items.len() as f32 * item_h + notice_h;
-        let popup_h = (total_content_h + pad * 2.0).min(240.0 * ps);
-        let popup_w = anchor.w.max(300.0 * ps);
-        let popup_x = (anchor.x + anchor.w - popup_w).max(16.0);
-        let below_space = (panel_y + panel_h - 14.0 * ps) - (anchor.y + anchor.h + 4.0 * ps);
-        let popup_y = if below_space >= popup_h || anchor.y - panel_y < popup_h {
-            anchor.y + anchor.h + 4.0 * ps
-        } else {
-            anchor.y - popup_h - 4.0 * ps
-        };
-        self.model_dropdown_rect = Some(RectF {
-            x: popup_x,
-            y: popup_y,
-            w: popup_w,
-            h: popup_h,
-        });
-
-        draw_shadow_rounded_rect(pixmap, popup_x, popup_y, popup_w, popup_h, 11.0 * ps, 4);
-        fill_rounded_rect(
-            pixmap,
-            popup_x,
-            popup_y,
-            popup_w,
-            popup_h,
-            11.0 * ps,
-            theme::dock_bg(),
-        );
-        stroke_rounded_rect(
-            pixmap,
-            popup_x,
-            popup_y,
-            popup_w,
-            popup_h,
-            11.0 * ps,
-            1.2 * ps,
-            theme::border(),
-        );
-
-        let view_h = (popup_h - pad * 2.0).max(item_h);
-        self.model_dropdown_max_scroll_y = (total_content_h - view_h).max(0.0);
-        self.model_dropdown_scroll_y = self
-            .model_dropdown_scroll_y
-            .clamp(0.0, self.model_dropdown_max_scroll_y);
-        let has_sb = self.model_dropdown_max_scroll_y > 1.0;
-        let inner_w = (popup_w - pad * 2.0 - if has_sb { 8.0 * ps } else { 0.0 }).max(40.0);
-
-        if let Some(mut ppm) = Pixmap::new(
-            (popup_w - pad * 2.0).ceil().max(1.0) as u32,
-            view_h.ceil().max(1.0) as u32,
-        ) {
-            let mut iy = -self.model_dropdown_scroll_y;
-            for (id, lbl, active) in items {
-                let ir = RectF {
-                    x: 0.0,
-                    y: iy,
-                    w: inner_w,
-                    h: item_h,
-                };
-                if iy + item_h >= 0.0 && iy <= view_h {
-                    let hit = SettingsHit::AiSelectModel(id);
-                    let hov = self.hover.as_ref() == Some(&hit);
-                    if hov || active {
-                        fill_rounded_rect(
-                            &mut ppm,
-                            ir.x,
-                            ir.y,
-                            ir.w,
-                            ir.h,
-                            7.0 * ps,
-                            if hov {
-                                theme::accent_soft()
-                            } else {
-                                theme::surface()
-                            },
-                        );
-                    }
-                    let disp = text.ellipsize(&lbl, ir.w - 34.0 * ps, 11.6 * ps, active);
-                    text.draw(
-                        &mut ppm,
-                        &disp,
-                        ir.x + 12.0 * ps,
-                        ir.y + ir.h * 0.5 + 3.9 * ps,
-                        11.6 * ps,
-                        if active {
-                            theme::accent()
-                        } else {
-                            theme::text()
-                        },
-                        active,
-                    );
-                    if active {
-                        draw_check(
-                            &mut ppm,
-                            ir.x + ir.w - 16.0 * ps,
-                            ir.y + ir.h * 0.5,
-                            4.5 * ps,
-                            theme::accent(),
-                        );
-                    }
-                    push_clipped_hit(
-                        &mut self.hit_regions,
-                        popup_x + pad,
-                        popup_y + pad,
-                        view_h,
-                        ir,
-                        hit,
-                    );
-                }
-                iy += item_h;
-            }
-            if notice_h > 0.0 && iy + notice_h >= 0.0 && iy <= view_h {
-                let msg = if self.opencode_models_loading {
-                    tr(
-                        "Загрузка моделей из OpenCode…",
-                        "Fetching models from OpenCode…",
-                    )
-                    .to_string()
-                } else {
-                    self.opencode_models_err.clone().unwrap_or_default()
-                };
-                let is_err = !self.opencode_models_loading && self.opencode_models_err.is_some();
-                let mdisp = text.ellipsize(&msg, inner_w - 20.0 * ps, 10.6 * ps, false);
-                text.draw(
-                    &mut ppm,
-                    &mdisp,
-                    12.0 * ps,
-                    iy + notice_h * 0.5 + 3.5 * ps,
-                    10.6 * ps,
-                    if is_err {
-                        theme::danger()
-                    } else {
-                        theme::text_muted()
-                    },
-                    false,
-                );
-            }
-            pixmap.draw_pixmap(
-                (popup_x + pad).round() as i32,
-                (popup_y + pad).round() as i32,
-                ppm.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
-        }
-
-        if has_sb {
-            let track_w = 4.0 * ps;
-            let track_x = popup_x + popup_w - pad - track_w;
-            let thumb_h =
-                ((view_h / total_content_h.max(1.0)) * view_h).clamp(22.0 * ps, view_h * 0.8);
-            let thumb_y = popup_y
-                + pad
-                + (self.model_dropdown_scroll_y / self.model_dropdown_max_scroll_y)
-                    * (view_h - thumb_h);
-            fill_rounded_rect(
-                pixmap,
-                track_x,
-                popup_y + pad,
-                track_w,
-                view_h,
-                track_w * 0.5,
-                Color::from_rgba8(255, 255, 255, 18),
-            );
-            fill_rounded_rect(
-                pixmap,
-                track_x,
-                thumb_y,
-                track_w,
-                thumb_h,
-                track_w * 0.5,
-                theme::text_muted(),
-            );
-        }
     }
 }
 
@@ -2057,267 +1423,6 @@ fn draw_action_button(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_dropdown_row(
-    pm: &mut Pixmap,
-    ps: f32,
-    r: RectF,
-    label: &str,
-    selected_text: &str,
-    open: bool,
-    hovered: bool,
-    text: &mut TextRenderer,
-) -> RectF {
-    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
-    stroke_rounded_rect(
-        pm,
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        11.0 * ps,
-        1.0 * ps,
-        theme::border_subtle(),
-    );
-    let trig_w = (r.w * 0.56).clamp(220.0 * ps, 390.0 * ps);
-    let trig_h = 30.0 * ps;
-    let trig = RectF {
-        x: r.x + r.w - trig_w - 8.0 * ps,
-        y: r.y + (r.h - trig_h) * 0.5,
-        w: trig_w,
-        h: trig_h,
-    };
-    let ldisp = text.ellipsize(
-        label,
-        (trig.x - r.x - 22.0 * ps).max(60.0),
-        13.0 * ps,
-        false,
-    );
-    text.draw(
-        pm,
-        &ldisp,
-        r.x + 14.0 * ps,
-        r.y + r.h * 0.5 + 4.6 * ps,
-        13.0 * ps,
-        theme::text(),
-        false,
-    );
-    fill_rounded_rect(
-        pm,
-        trig.x,
-        trig.y,
-        trig.w,
-        trig.h,
-        8.0 * ps,
-        if hovered || open {
-            theme::surface_hover()
-        } else {
-            theme::card_bg()
-        },
-    );
-    stroke_rounded_rect(
-        pm,
-        trig.x,
-        trig.y,
-        trig.w,
-        trig.h,
-        8.0 * ps,
-        if open { 1.5 * ps } else { 1.0 * ps },
-        if open {
-            theme::accent()
-        } else {
-            theme::border()
-        },
-    );
-    let vdisp = text.ellipsize(selected_text, trig.w - 34.0 * ps, 11.8 * ps, false);
-    text.draw(
-        pm,
-        &vdisp,
-        trig.x + 12.0 * ps,
-        trig.y + trig.h * 0.5 + 4.0 * ps,
-        11.8 * ps,
-        theme::text(),
-        false,
-    );
-    draw_chevron(
-        pm,
-        trig.x + trig.w - 15.0 * ps,
-        trig.y + trig.h * 0.5,
-        4.0 * ps,
-        open,
-        if open {
-            theme::accent()
-        } else {
-            theme::text_muted()
-        },
-    );
-    trig
-}
-
-fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, up: bool, color: Color) {
-    let mut pb = PathBuilder::new();
-    let dy = if up { -size * 0.55 } else { size * 0.55 };
-    pb.move_to(cx - size, cy - dy);
-    pb.line_to(cx, cy + dy);
-    pb.line_to(cx + size, cy - dy);
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: (size * 0.42).max(1.4),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-fn draw_check(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx - size, cy);
-    pb.line_to(cx - size * 0.2, cy + size * 0.72);
-    pb.line_to(cx + size, cy - size * 0.65);
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: (size * 0.36).max(1.5),
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        pm.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_text_field_row(
-    pm: &mut Pixmap,
-    ps: f32,
-    r: RectF,
-    label: &str,
-    value: &str,
-    placeholder: &str,
-    focused: bool,
-    hovered: bool,
-    all_selected: bool,
-    caret_visible: bool,
-    text: &mut TextRenderer,
-) -> RectF {
-    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
-    stroke_rounded_rect(
-        pm,
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        11.0 * ps,
-        1.0 * ps,
-        theme::border_subtle(),
-    );
-    let box_w = (r.w * 0.56).clamp(220.0 * ps, 390.0 * ps);
-    let box_h = 30.0 * ps;
-    let bx = r.x + r.w - box_w - 8.0 * ps;
-    let by = r.y + (r.h - box_h) * 0.5;
-    let box_r = RectF {
-        x: bx,
-        y: by,
-        w: box_w,
-        h: box_h,
-    };
-
-    let ldisp = text.ellipsize(label, (bx - r.x - 22.0 * ps).max(60.0), 13.0 * ps, false);
-    text.draw(
-        pm,
-        &ldisp,
-        r.x + 14.0 * ps,
-        r.y + r.h * 0.5 + 4.6 * ps,
-        13.0 * ps,
-        theme::text(),
-        false,
-    );
-
-    fill_rounded_rect(pm, bx, by, box_w, box_h, 8.0 * ps, theme::card_bg());
-    stroke_rounded_rect(
-        pm,
-        bx,
-        by,
-        box_w,
-        box_h,
-        8.0 * ps,
-        if focused { 1.5 * ps } else { 1.0 * ps },
-        if focused {
-            theme::accent()
-        } else if hovered {
-            theme::text_muted()
-        } else {
-            theme::border()
-        },
-    );
-
-    let inner_pad = 10.0 * ps;
-    let text_max = (box_w - inner_pad * 2.0 - 4.0 * ps).max(40.0);
-    let showing_val = !value.is_empty();
-    let raw = if showing_val { value } else { placeholder };
-    let disp = tail_fit(text, raw, text_max, 11.8 * ps, focused && showing_val);
-    let tw = text.measure(&disp, 11.8 * ps, false);
-    if all_selected && showing_val {
-        fill_rounded_rect(
-            pm,
-            bx + inner_pad - 2.0 * ps,
-            by + 6.0 * ps,
-            (tw + 4.0 * ps).min(text_max + 4.0 * ps),
-            box_h - 12.0 * ps,
-            4.0 * ps,
-            theme::accent_alpha(90),
-        );
-    }
-    text.draw(
-        pm,
-        &disp,
-        bx + inner_pad,
-        by + box_h * 0.5 + 4.0 * ps,
-        11.8 * ps,
-        if showing_val {
-            theme::text()
-        } else {
-            theme::text_muted()
-        },
-        false,
-    );
-    if focused && caret_visible {
-        let cx = bx + inner_pad + if showing_val { tw } else { 0.0 } + 1.0 * ps;
-        fill_rect(
-            pm,
-            cx,
-            by + 7.0 * ps,
-            1.6 * ps,
-            box_h - 14.0 * ps,
-            theme::accent(),
-        );
-    }
-    box_r
-}
-
-fn tail_fit(text: &mut TextRenderer, s: &str, max_w: f32, size: f32, prefer_tail: bool) -> String {
-    if !prefer_tail || text.measure(s, size, false) <= max_w {
-        return text.ellipsize(s, max_w, size, false);
-    }
-    let chars: Vec<char> = s.chars().collect();
-    for start in 0..chars.len() {
-        let cand: String = std::iter::once('…')
-            .chain(chars[start..].iter().copied())
-            .collect();
-        if text.measure(&cand, size, false) <= max_w {
-            return cand;
-        }
-    }
-    "…".to_string()
-}
-
 fn draw_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
     let mut pb = PathBuilder::new();
     pb.push_circle(cx, cy, r);
@@ -2334,13 +1439,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_renders_all_tabs_with_opencode_backend() {
+    fn settings_renders_all_tabs() {
         let mut st = SettingsState::new();
         st.anim_progress = 1.0;
-        st.opencode_checked = true;
-        st.opencode_version = Some("v2.6.7".to_string());
-        let mut cfg = Config::default();
-        cfg.ai.model = "opencode/deepseek-v4.1-flash-free".to_string();
+        let cfg = Config::default();
         let mut pm = Pixmap::new(1280, 800).unwrap();
         let mut text = TextRenderer::new();
 
@@ -2367,6 +1469,10 @@ mod tests {
             .hit_regions
             .iter()
             .any(|(_, h)| matches!(h, SettingsHit::ShortcutRow(id) if id == "switcher_next")));
+        assert!(!st
+            .hit_regions
+            .iter()
+            .any(|(_, h)| matches!(h, SettingsHit::ShortcutRow(id) if id == "ai_assistant")));
         st.start_recording("switcher_next".to_string());
         assert!(st.is_recording());
         assert!(st.cancel_recording());
@@ -2387,40 +1493,5 @@ mod tests {
             .hit_regions
             .iter()
             .any(|(_, h)| matches!(h, SettingsHit::WpeToggleSteamSync)));
-
-        // AI tab (OpenCode backend + model droplist)
-        st.opencode_models = vec![
-            "opencode/big-pickle".to_string(),
-            "opencode/deepseek-v4.1-flash-free".to_string(),
-        ];
-        st.set_tab(SettingsTab::Assistant);
-        st.render(&mut pm, 1.0, &mut text, &cfg);
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiModelDropdown)));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiWakeWordsField)));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiOpenOpenCode)));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiResetChat)));
-
-        st.model_dropdown_open = true;
-        st.render(&mut pm, 1.0, &mut text, &cfg);
-        assert!(st.model_dropdown_rect.is_some());
-        assert!(st.hit_regions.iter().any(
-            |(_, h)| matches!(h, SettingsHit::AiSelectModel(m) if m == "opencode/big-pickle")
-        ));
-        assert!(st
-            .hit_regions
-            .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiSelectModel(m) if m.is_empty())));
     }
 }
