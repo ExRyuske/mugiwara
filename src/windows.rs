@@ -113,9 +113,6 @@ impl WindowManagerState {
             backend.hide_special_minimized();
             return Ok("already-minimized".to_string());
         }
-        if win.as_ref().map(|w| w.fullscreen).unwrap_or(false) {
-            let _ = backend.clear_window_fullscreen(id);
-        }
         let origin = win
             .as_ref()
             .filter(|w| !w.workspace_id.is_empty() && !w.minimized)
@@ -170,10 +167,6 @@ impl WindowManagerState {
                 let win = backend
                     .active_window()
                     .ok_or("no active window to restore/minimize")?;
-                if win.fullscreen {
-                    let _ = backend.clear_window_fullscreen(&win.id);
-                    return Ok("restored".to_string());
-                }
                 let wa = work_area_for_window(backend, &win);
                 let top_inset = backend.titlebar_inset_for_window(&win);
                 let cur = self

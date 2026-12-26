@@ -40,22 +40,6 @@ pub(super) struct ExtToplevelEntry {
     pub(super) closed: bool,
 }
 
-pub(super) struct WlrToplevelEntry {
-    pub(super) handle: zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
-    pub(super) title: String,
-    pub(super) app_id: String,
-    pub(super) activated: bool,
-    pub(super) closed: bool,
-}
-
-pub(super) struct ExtWorkspaceEntry {
-    pub(super) handle: ext_workspace_handle_v1::ExtWorkspaceHandleV1,
-    pub(super) id: String,
-    pub(super) name: String,
-    pub(super) active: bool,
-    pub(super) removed: bool,
-}
-
 pub(super) struct ExtCapJob {
     pub(super) _source: ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     pub(super) session: ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
@@ -246,6 +230,15 @@ impl LayerSurfaceBuf {
         self.layer.destroy();
         self.surface.destroy();
     }
+}
+
+pub(super) struct AiPromptDrag {
+    pub(super) start_mx: i32,
+    pub(super) start_my: i32,
+    pub(super) start_cursor: Option<(i32, i32)>,
+    pub(super) grab_sx: f32,
+    pub(super) grab_sy: f32,
+    pub(super) last_move: Instant,
 }
 
 pub(super) struct MagnifierState {

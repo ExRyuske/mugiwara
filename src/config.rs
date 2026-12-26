@@ -37,7 +37,7 @@ impl Default for ShortcutsConfig {
             switcher_prev: "ALT + SHIFT + Tab".to_string(),
             app_switcher_next: "SUPER + Grave".to_string(),
             app_switcher_prev: "SUPER + SHIFT + Grave".to_string(),
-            ai_assistant: "CTRL + Space".to_string(),
+            ai_assistant: "SUPER + Space".to_string(),
             screenshot_region: "SUPER + SHIFT + S".to_string(),
             screenshot_ocr: "SUPER + SHIFT + T".to_string(),
             close_window: "SUPER + Q".to_string(),
@@ -215,52 +215,6 @@ impl ShortcutsConfig {
         let (mods, key) = Self::split_mods_key(binding);
         (mods.join(" "), Self::map_hypr_key(&key))
     }
-
-    pub fn format_sway(binding: &str) -> String {
-        let (mods, key) = Self::split_mods_key(binding);
-        let mut out: Vec<String> = mods
-            .into_iter()
-            .map(|m| match m.to_ascii_uppercase().as_str() {
-                "SUPER" | "META" => "Mod4".to_string(),
-                "ALT" => "Mod1".to_string(),
-                "CTRL" | "CONTROL" => "Control".to_string(),
-                "SHIFT" => "Shift".to_string(),
-                other => other.to_string(),
-            })
-            .collect();
-        let k = match key.as_str() {
-            "Grave" | "`" | "~" => "grave".to_string(),
-            "Comma" => "comma".to_string(),
-            "Period" => "period".to_string(),
-            "Slash" => "slash".to_string(),
-            "Minus" => "minus".to_string(),
-            "Equal" => "equal".to_string(),
-            other if other.len() == 1 => other.to_ascii_lowercase(),
-            other => other.to_string(),
-        };
-        if !k.is_empty() {
-            out.push(k);
-        }
-        out.join("+")
-    }
-
-    pub fn format_niri(binding: &str) -> String {
-        let (mods, key) = Self::split_mods_key(binding);
-        let mut out: Vec<String> = mods
-            .into_iter()
-            .map(|m| match m.to_ascii_uppercase().as_str() {
-                "SUPER" | "META" => "Mod".to_string(),
-                "ALT" => "Alt".to_string(),
-                "CTRL" | "CONTROL" => "Ctrl".to_string(),
-                "SHIFT" => "Shift".to_string(),
-                other => other.to_string(),
-            })
-            .collect();
-        if !key.is_empty() {
-            out.push(key);
-        }
-        out.join("+")
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -300,17 +254,13 @@ impl Default for WallpaperEngineConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AiConfig {
-    pub provider: String,
+    pub opencode_bin: String,
     pub model: String,
-    pub base_url: String,
-    pub api_key: String,
-    pub custom_cli_cmd: String,
+    pub agent: String,
+    pub attach_screenshot: bool,
     pub computer_use_enabled: bool,
     pub restore_cursor: bool,
-    pub allow_shell_tool: bool,
-    pub max_steps: u32,
     pub screenshot_max_width: u32,
-    pub hud_text_enabled: bool,
     pub voice_enabled: bool,
     pub wake_word_enabled: bool,
     pub wake_words: Vec<String>,
@@ -324,26 +274,19 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            provider: "openai".to_string(),
-            model: "gpt-4o".to_string(),
-            base_url: String::new(),
-            api_key: String::new(),
-            custom_cli_cmd: String::new(),
+            opencode_bin: "opencode".to_string(),
+            model: String::new(),
+            agent: String::new(),
+            attach_screenshot: true,
             computer_use_enabled: true,
             restore_cursor: true,
-            allow_shell_tool: false,
-            max_steps: 12,
             screenshot_max_width: 1280,
-            hud_text_enabled: true,
             voice_enabled: false,
             wake_word_enabled: true,
             wake_words: vec![
-                "strawhat".to_string(),
-                "страухат".to_string(),
-                "строухэт".to_string(),
-                "шляпа".to_string(),
-                "ассистент".to_string(),
-                "эй ассистент".to_string(),
+                "hey_jarvis".to_string(),
+                "alexa".to_string(),
+                "hey_mycroft".to_string(),
             ],
             stt_backend: "gigaam-v4".to_string(),
             stt_api_url: String::new(),
@@ -773,8 +716,6 @@ mod tests {
             ShortcutsConfig::format_hypr_conf(&sc.switcher_prev),
             ("ALT SHIFT".to_string(), "Tab".to_string())
         );
-        assert_eq!(ShortcutsConfig::format_sway(&sc.close_window), "Mod4+q");
-        assert_eq!(ShortcutsConfig::format_niri(&sc.switcher_next), "Alt+Tab");
         assert!(sc.set_by_id("switcher_next", "SUPER + Tab".to_string()));
         assert_eq!(sc.switcher_hold_mod(), SwitcherHoldMod::Super);
     }

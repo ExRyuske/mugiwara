@@ -11,9 +11,8 @@ mod dock_ctrl;
 mod surface;
 
 use surface::{
-    ActiveMode, CallbackKind, ExtCapJob, ExtToplevelEntry, ExtWorkspaceEntry, FracScaleTarget,
+    ActiveMode, AiPromptDrag, CallbackKind, ExtCapJob, ExtToplevelEntry, FracScaleTarget,
     LayerSurfaceBuf, MagnifierState, OutputEntry, PendingClipSource, PointerSurface, WlrCapJob,
-    WlrToplevelEntry,
 };
 
 use crate::apps::icons::{IconCache, PrewarmedIcons};
@@ -33,10 +32,7 @@ use crate::ui::overview::{
     HitTarget, OverlayViewMode, OverviewState, OverviewWindow, RectF,
 };
 use crate::ui::screenshot::{ScreenshotState, ScreenshotTool, ToolbarHit};
-use crate::ui::settings::{
-    is_known_default_model, provider_default_model, visible_ai_fields, SettingsDropdown,
-    SettingsHit, SettingsState, SettingsTab, SettingsTextField,
-};
+use crate::ui::settings::{SettingsHit, SettingsState, SettingsTab};
 use crate::ui::switcher::{SwitcherHit, SwitcherState, SwitcherWindow};
 use crate::ui::wallpaper::{PrewarmedWallpaper, WallpaperCache};
 use crate::wayland::capture::{
@@ -82,9 +78,6 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
     ext_image_copy_capture_session_v1,
 };
-use wayland_protocols::ext::workspace::v1::client::{
-    ext_workspace_group_handle_v1, ext_workspace_handle_v1, ext_workspace_manager_v1,
-};
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
@@ -95,9 +88,6 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
     zwlr_data_control_source_v1,
-};
-use wayland_protocols_wlr::foreign_toplevel::v1::client::{
-    zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
@@ -135,8 +125,6 @@ struct AppState {
     frac_scale_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
 
     ext_toplevel_list: Option<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
-    wlr_toplevel_mgr: Option<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
-    ext_workspace_mgr: Option<ext_workspace_manager_v1::ExtWorkspaceManagerV1>,
 
     ext_copy_mgr: Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
     ext_out_src_mgr:
@@ -157,8 +145,6 @@ struct AppState {
     // Tracked protocol state
     outputs: Vec<OutputEntry>,
     ext_toplevels: Vec<ExtToplevelEntry>,
-    wlr_toplevels: Vec<WlrToplevelEntry>,
-    ext_workspaces: Vec<ExtWorkspaceEntry>,
     ext_caps: HashMap<u64, ExtCapJob>,
     wlr_caps: HashMap<u64, WlrCapJob>,
     next_cap_id: u64,
@@ -218,6 +204,9 @@ struct AppState {
     ai_overlay_dirty: bool,
     ai_prompt_hits: Vec<(RectF, crate::ui::assistant::AiPromptHit)>,
     ai_prompt_hover: Option<crate::ui::assistant::AiPromptHit>,
+    ai_prompt_drag: Option<AiPromptDrag>,
+    ai_prompt_kb_mode: zwlr_layer_surface_v1::KeyboardInteractivity,
+    ai_prompt_kb_focused: bool,
     wpe_steam_config_path: Option<std::path::PathBuf>,
     wpe_cfg_mtime: Option<std::time::SystemTime>,
     last_wpe_check: Option<Instant>,
@@ -280,8 +269,6 @@ impl AppState {
             viewporter: None,
             frac_scale_mgr: None,
             ext_toplevel_list: None,
-            wlr_toplevel_mgr: None,
-            ext_workspace_mgr: None,
             ext_copy_mgr: None,
             ext_out_src_mgr: None,
             ext_top_src_mgr: None,
@@ -295,8 +282,6 @@ impl AppState {
             virtual_input: virtual_input::VirtualInput::new(),
             outputs: Vec::new(),
             ext_toplevels: Vec::new(),
-            wlr_toplevels: Vec::new(),
-            ext_workspaces: Vec::new(),
             ext_caps: HashMap::new(),
             wlr_caps: HashMap::new(),
             next_cap_id: 1,
@@ -355,6 +340,9 @@ impl AppState {
             ai_overlay_dirty: false,
             ai_prompt_hits: Vec::new(),
             ai_prompt_hover: None,
+            ai_prompt_drag: None,
+            ai_prompt_kb_mode: zwlr_layer_surface_v1::KeyboardInteractivity::None,
+            ai_prompt_kb_focused: false,
             wpe_steam_config_path: crate::wallpaper_engine::steam_wpe_config_path(),
             wpe_cfg_mtime: None,
             last_wpe_check: None,
@@ -406,144 +394,22 @@ impl AppState {
     }
 
     fn current_windows(&self) -> Vec<WindowInfo> {
-        if self.compositor_backend.name() != "wayland"
-            && self.compositor_backend.name() != "kde"
-            && self.compositor_backend.name() != "gnome"
-        {
-            return self.compositor_backend.windows();
-        }
-        // Generic Wayland fallback via zwlr_foreign_toplevel_management or ext_foreign_toplevel_list
-        if !self.wlr_toplevels.is_empty() {
-            return self
-                .wlr_toplevels
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| !t.closed)
-                .map(|(i, t)| WindowInfo {
-                    id: format!("wlr:{i}"),
-                    stable_id: None,
-                    title: if t.title.is_empty() {
-                        t.app_id.clone()
-                    } else {
-                        t.title.clone()
-                    },
-                    app_id: t.app_id.clone(),
-                    workspace_id: "0".to_string(),
-                    workspace_name: "1".to_string(),
-                    monitor: String::new(),
-                    x: 0,
-                    y: 0,
-                    width: 1280,
-                    height: 800,
-                    floating: false,
-                    focused: t.activated,
-                    minimized: false,
-                    fullscreen: false,
-                    pid: 0,
-                })
-                .collect();
-        }
-        self.ext_toplevels
-            .iter()
-            .filter(|t| !t.closed)
-            .map(|t| WindowInfo {
-                id: format!("ext:{}", t.identifier),
-                stable_id: Some(t.identifier.clone()),
-                title: if t.title.is_empty() {
-                    t.app_id.clone()
-                } else {
-                    t.title.clone()
-                },
-                app_id: t.app_id.clone(),
-                workspace_id: "0".to_string(),
-                workspace_name: "1".to_string(),
-                monitor: String::new(),
-                x: 0,
-                y: 0,
-                width: 1280,
-                height: 800,
-                floating: false,
-                focused: false,
-                minimized: false,
-                fullscreen: false,
-                pid: 0,
-            })
-            .collect()
+        self.compositor_backend.windows()
     }
 
-    fn current_workspaces(&self, windows: &[WindowInfo]) -> Vec<WorkspaceInfo> {
-        if self.compositor_backend.name() != "wayland"
-            && self.compositor_backend.name() != "kde"
-            && self.compositor_backend.name() != "gnome"
-        {
-            return self.compositor_backend.workspaces();
-        }
-        if !self.ext_workspaces.is_empty() {
-            return self
-                .ext_workspaces
-                .iter()
-                .filter(|w| !w.removed)
-                .map(|w| WorkspaceInfo {
-                    id: w.id.clone(),
-                    name: if w.name.is_empty() {
-                        w.id.clone()
-                    } else {
-                        w.name.clone()
-                    },
-                    monitor: String::new(),
-                    active: w.active,
-                    window_count: windows
-                        .iter()
-                        .filter(|win| win.workspace_id == w.id)
-                        .count(),
-                })
-                .collect();
-        }
-        Vec::new()
+    fn current_workspaces(&self, _windows: &[WindowInfo]) -> Vec<WorkspaceInfo> {
+        self.compositor_backend.workspaces()
     }
 
     fn focus_window(&self, win: &WindowInfo) -> Result<(), String> {
-        if let Some(rest) = win.id.strip_prefix("wlr:") {
-            if let Ok(idx) = rest.parse::<usize>() {
-                if let (Some(entry), Some(seat)) = (self.wlr_toplevels.get(idx), &self.seat) {
-                    entry.handle.activate(seat);
-                    return Ok(());
-                }
-            }
-            return Err("foreign toplevel handle not found".to_string());
-        }
         self.compositor_backend.focus_window(&win.id)
     }
 
     fn close_window(&self, win: &WindowInfo) -> Result<(), String> {
-        if let Some(rest) = win.id.strip_prefix("wlr:") {
-            if let Ok(idx) = rest.parse::<usize>() {
-                if let Some(entry) = self.wlr_toplevels.get(idx) {
-                    entry.handle.close();
-                    return Ok(());
-                }
-            }
-            return Err("foreign toplevel handle not found".to_string());
-        }
         self.compositor_backend.close_window(&win.id)
     }
 
     fn switch_workspace(&self, ws_id: &str) -> Result<(), String> {
-        if !self.ext_workspaces.is_empty()
-            && matches!(self.compositor_backend.name(), "wayland" | "kde" | "gnome")
-        {
-            if let Some(ws) = self
-                .ext_workspaces
-                .iter()
-                .find(|w| w.id == ws_id && !w.removed)
-            {
-                ws.handle.activate();
-                if let Some(mgr) = &self.ext_workspace_mgr {
-                    mgr.commit();
-                }
-                return Ok(());
-            }
-        }
         self.compositor_backend.switch_workspace(ws_id)
     }
 
@@ -709,6 +575,9 @@ impl AppState {
             Some(Some(addr)) => {
                 let changed = self.last_active_hypr_addr.as_deref() != Some(addr.as_str());
                 self.last_active_hypr_addr = Some(addr.clone());
+                if changed && self.pointer_surface != PointerSurface::AiPrompt {
+                    self.collapse_ai_prompt_if_unfocused();
+                }
                 if changed
                     && self.config.focus_on_activate
                     && self.config.window_mode == "floating"
@@ -720,7 +589,7 @@ impl AppState {
                         .into_iter()
                         .find(|w| w.id.eq_ignore_ascii_case(&addr))
                     {
-                        if w.floating && !w.fullscreen {
+                        if w.focused && w.floating && !w.fullscreen {
                             let _ = self.compositor_backend.bring_window_to_top(&addr);
                         }
                     }
@@ -792,6 +661,7 @@ impl AppState {
         } else if self.reusable_overlay_scratch.is_some() {
             surf.scratch = self.reusable_overlay_scratch.take();
         }
+        self.collapse_ai_prompt_if_unfocused();
         self.overlay = Some(surf);
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
@@ -804,6 +674,23 @@ impl AppState {
             {
                 break;
             }
+        }
+        // Re-raise AI surfaces strictly above the newly mapped overlay (Overview / Settings / Switcher).
+        if self.ai_overlay_surf.is_some()
+            || self.ai_prompt_surf.is_some()
+            || self.ai.hud.has_overlay_visuals()
+            || self.ai.hud.has_prompt_window()
+        {
+            if let Some(s) = self.ai_overlay_surf.take() {
+                s.destroy();
+            }
+            if let Some(s) = self.ai_prompt_surf.take() {
+                s.destroy();
+            }
+            self.ai_prompt_kb_mode = zwlr_layer_surface_v1::KeyboardInteractivity::None;
+            self.ai_prompt_kb_focused = false;
+            self.ai_overlay_dirty = true;
+            self.sync_ai_surfaces(qh, eq);
         }
         Ok(())
     }
@@ -999,6 +886,9 @@ impl AppState {
                 _ => SettingsTab::General,
             };
             st.set_tab(target);
+        }
+        if st.tab == SettingsTab::Assistant {
+            st.ensure_opencode_loaded(&self.config);
         }
         self.active_mode = ActiveMode::Settings(st);
         self.anim_start = Some(Instant::now());
@@ -1642,116 +1532,74 @@ impl AppState {
                 _ => {}
             },
             ActiveMode::Settings(st) => {
-                if st.open_dropdown.is_some() {
-                    if matches!(action, KeyAction::Escape | KeyAction::Enter) {
-                        st.open_dropdown = None;
-                        self.needs_redraw = true;
-                    }
-                    return;
-                }
-                if let Some(field) = st.focused_field {
-                    let get_mut =
-                        |ai: &mut crate::config::AiConfig, f: SettingsTextField| -> String {
-                            match f {
-                                SettingsTextField::AiModel => ai.model.clone(),
-                                SettingsTextField::AiBaseUrl => ai.base_url.clone(),
-                                SettingsTextField::AiApiKey => ai.api_key.clone(),
-                                SettingsTextField::AiCustomCli => ai.custom_cli_cmd.clone(),
-                                SettingsTextField::AiWakeWords => ai.wake_words.join(", "),
-                            }
-                        };
-                    let set_val =
-                        |ai: &mut crate::config::AiConfig, f: SettingsTextField, val: String| {
-                            match f {
-                                SettingsTextField::AiModel => ai.model = val,
-                                SettingsTextField::AiBaseUrl => ai.base_url = val,
-                                SettingsTextField::AiApiKey => ai.api_key = val,
-                                SettingsTextField::AiCustomCli => ai.custom_cli_cmd = val,
-                                SettingsTextField::AiWakeWords => {
-                                    ai.wake_words = val
-                                        .split(',')
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(String::from)
-                                        .collect();
-                                }
-                            }
-                        };
+                if st.wake_field_focused {
+                    let sync_wake = |ai: &mut crate::config::AiConfig, draft: &str| {
+                        ai.wake_words = draft
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .collect();
+                    };
                     match action {
                         KeyAction::Escape | KeyAction::Enter => {
-                            st.focused_field = None;
-                            st.field_all_selected = false;
+                            st.wake_field_focused = false;
+                            st.wake_field_all_selected = false;
+                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
                             let _ = self.config.save();
                             st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
                             self.needs_redraw = true;
                         }
-                        KeyAction::Tab | KeyAction::ShiftTab => {
-                            let fields = visible_ai_fields(&self.config.ai.provider);
-                            if let Some(pos) = fields.iter().position(|f| *f == field) {
-                                let next_pos = if action == KeyAction::Tab {
-                                    (pos + 1) % fields.len()
-                                } else {
-                                    (pos + fields.len() - 1) % fields.len()
-                                };
-                                st.focused_field = Some(fields[next_pos]);
-                                st.field_all_selected = false;
-                                st.caret_visible = true;
-                                self.last_caret_toggle = Instant::now();
-                                self.needs_redraw = true;
-                            }
-                        }
                         KeyAction::SelectAll => {
-                            st.field_all_selected = true;
+                            st.wake_field_all_selected = true;
                             self.needs_redraw = true;
                         }
                         KeyAction::Backspace => {
-                            let mut val = get_mut(&mut self.config.ai, field);
-                            if st.field_all_selected {
-                                val.clear();
-                                st.field_all_selected = false;
+                            if st.wake_field_all_selected {
+                                st.wake_words_draft.clear();
+                                st.wake_field_all_selected = false;
                             } else {
-                                val.pop();
+                                st.wake_words_draft.pop();
                             }
-                            set_val(&mut self.config.ai, field, val);
+                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
                             let _ = self.config.save();
                             st.caret_visible = true;
                             self.last_caret_toggle = Instant::now();
                             self.needs_redraw = true;
                         }
                         KeyAction::DeleteWord => {
-                            let mut val = get_mut(&mut self.config.ai, field);
-                            if st.field_all_selected {
-                                val.clear();
-                                st.field_all_selected = false;
+                            if st.wake_field_all_selected {
+                                st.wake_words_draft.clear();
+                                st.wake_field_all_selected = false;
                             } else {
-                                let trimmed = val.trim_end().to_string();
+                                let trimmed = st.wake_words_draft.trim_end().to_string();
                                 if let Some(pos) = trimmed
                                     .rfind(|c: char| c.is_whitespace() || c == '/' || c == ',')
                                 {
-                                    val = trimmed[..pos].to_string();
+                                    st.wake_words_draft = trimmed[..pos].to_string();
                                 } else {
-                                    val.clear();
+                                    st.wake_words_draft.clear();
                                 }
                             }
-                            set_val(&mut self.config.ai, field, val);
+                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
                             let _ = self.config.save();
                             self.needs_redraw = true;
                         }
                         KeyAction::ClearLine => {
-                            set_val(&mut self.config.ai, field, String::new());
-                            st.field_all_selected = false;
+                            st.wake_words_draft.clear();
+                            st.wake_field_all_selected = false;
+                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
                             let _ = self.config.save();
                             self.needs_redraw = true;
                         }
                         KeyAction::Paste => {
                             if let Some(pasted) = crate::wayland::clipboard::read_clipboard_text() {
-                                let mut val = get_mut(&mut self.config.ai, field);
-                                if st.field_all_selected {
-                                    val.clear();
-                                    st.field_all_selected = false;
+                                if st.wake_field_all_selected {
+                                    st.wake_words_draft.clear();
+                                    st.wake_field_all_selected = false;
                                 }
-                                val.push_str(&pasted);
-                                set_val(&mut self.config.ai, field, val);
+                                st.wake_words_draft.push_str(&pasted);
+                                sync_wake(&mut self.config.ai, &st.wake_words_draft);
                                 let _ = self.config.save();
                                 st.caret_visible = true;
                                 self.last_caret_toggle = Instant::now();
@@ -1759,19 +1607,25 @@ impl AppState {
                             }
                         }
                         KeyAction::Char(s) => {
-                            let mut val = get_mut(&mut self.config.ai, field);
-                            if st.field_all_selected {
-                                val.clear();
-                                st.field_all_selected = false;
+                            if st.wake_field_all_selected {
+                                st.wake_words_draft.clear();
+                                st.wake_field_all_selected = false;
                             }
-                            val.push_str(&s);
-                            set_val(&mut self.config.ai, field, val);
+                            st.wake_words_draft.push_str(&s);
+                            sync_wake(&mut self.config.ai, &st.wake_words_draft);
                             let _ = self.config.save();
                             st.caret_visible = true;
                             self.last_caret_toggle = Instant::now();
                             self.needs_redraw = true;
                         }
                         _ => {}
+                    }
+                    return;
+                }
+                if st.model_dropdown_open {
+                    if matches!(action, KeyAction::Escape | KeyAction::Enter) {
+                        st.model_dropdown_open = false;
+                        self.needs_redraw = true;
                     }
                     return;
                 }
@@ -1796,6 +1650,9 @@ impl AppState {
                             (SettingsTab::Assistant, false) => SettingsTab::Wallpapers,
                         };
                         st.set_tab(next);
+                        if st.tab == SettingsTab::Assistant {
+                            st.ensure_opencode_loaded(&self.config);
+                        }
                         self.needs_redraw = true;
                     }
                     KeyAction::Left | KeyAction::Right => {
@@ -1834,6 +1691,9 @@ impl AppState {
                                 (SettingsTab::Assistant, false) => SettingsTab::Wallpapers,
                             };
                             st.set_tab(next);
+                            if st.tab == SettingsTab::Assistant {
+                                st.ensure_opencode_loaded(&self.config);
+                            }
                         }
                         self.needs_redraw = true;
                     }
@@ -2284,6 +2144,9 @@ impl AppState {
     }
 
     fn handle_pointer_click(&mut self, button: u32, pressed: bool, qh: &QueueHandle<Self>) {
+        if pressed && self.pointer_surface == PointerSurface::Overlay {
+            self.collapse_ai_prompt_if_unfocused();
+        }
         const BTN_LEFT: u32 = 272;
         const BTN_RIGHT: u32 = 273;
 
@@ -2365,6 +2228,9 @@ impl AppState {
                         }
                         Some(SettingsHit::Tab(tab)) => {
                             st.set_tab(tab);
+                            if st.tab == SettingsTab::Assistant {
+                                st.ensure_opencode_loaded(&self.config);
+                            }
                             self.needs_redraw = true;
                         }
                         Some(SettingsHit::Language(code)) => {
@@ -2405,7 +2271,6 @@ impl AppState {
                             self.needs_redraw = true;
                         }
                         Some(SettingsHit::WpeLaunchSteamUi) => {
-                            st.open_dropdown = None;
                             match crate::wallpaper_engine::launch_steam_wpe_ui() {
                                 Ok(()) => st.set_status(
                                     crate::i18n::tr(
@@ -2419,7 +2284,6 @@ impl AppState {
                             self.needs_redraw = true;
                         }
                         Some(SettingsHit::WpeSyncNow) => {
-                            st.open_dropdown = None;
                             let res = self.sync_from_steam_wpe_now();
                             if let ActiveMode::Settings(s) = &mut self.active_mode {
                                 s.refresh_wpe();
@@ -2431,11 +2295,9 @@ impl AppState {
                             self.needs_redraw = true;
                         }
                         Some(SettingsHit::WpeStop) => {
-                            st.open_dropdown = None;
                             self.stop_wpe_wallpaper();
                         }
                         Some(SettingsHit::WpeToggleSteamSync) => {
-                            st.open_dropdown = None;
                             self.config.wallpaper_engine.sync_steam_ui =
                                 !self.config.wallpaper_engine.sync_steam_ui;
                             self.wpe_steam_config_path =
@@ -2451,45 +2313,43 @@ impl AppState {
                             }
                             self.needs_redraw = true;
                         }
-                        Some(SettingsHit::AiProviderDropdown) => {
-                            st.focused_field = None;
-                            st.open_dropdown =
-                                if st.open_dropdown == Some(SettingsDropdown::AiProvider) {
-                                    None
-                                } else {
-                                    Some(SettingsDropdown::AiProvider)
-                                };
-                            self.needs_redraw = true;
-                        }
-                        Some(SettingsHit::AiSelectProvider(id)) => {
-                            st.open_dropdown = None;
-                            let prev_model = self.config.ai.model.clone();
-                            self.config.ai.provider = id.clone();
-                            if is_known_default_model(&prev_model) {
-                                self.config.ai.model = provider_default_model(&id).to_string();
+                        Some(SettingsHit::AiModelDropdown) => {
+                            st.wake_field_focused = false;
+                            st.wake_field_all_selected = false;
+                            st.model_dropdown_open = !st.model_dropdown_open;
+                            st.model_dropdown_scroll_y = 0.0;
+                            if st.model_dropdown_open
+                                && !st.opencode_models_loading
+                                && st.opencode_models.is_empty()
+                            {
+                                st.start_opencode_fetch(&self.config);
                             }
-                            let _ = self.config.save();
-                            st.set_status(
-                                format!("{}: {id}", crate::i18n::tr("Провайдер", "Provider")),
-                                false,
-                            );
                             self.needs_redraw = true;
                         }
-                        Some(SettingsHit::AiTextField(field)) => {
-                            st.open_dropdown = None;
-                            st.focused_field = Some(field);
-                            st.field_all_selected = false;
+                        Some(SettingsHit::AiSelectModel(model_id)) => {
+                            st.wake_field_focused = false;
+                            st.wake_field_all_selected = false;
+                            self.config.ai.model = model_id;
+                            let _ = self.config.save();
+                            st.model_dropdown_open = false;
+                            st.set_status(crate::i18n::tr("Сохранено", "Saved"), false);
+                            self.needs_redraw = true;
+                        }
+                        Some(SettingsHit::AiWakeWordsField) => {
+                            st.model_dropdown_open = false;
+                            if !st.wake_field_focused {
+                                st.wake_words_draft = self.config.ai.wake_words.join(", ");
+                            }
+                            st.wake_field_focused = true;
+                            st.wake_field_all_selected = false;
                             st.caret_visible = true;
                             self.last_caret_toggle = Instant::now();
                             self.needs_redraw = true;
                         }
-                        Some(SettingsHit::AiToggleApiKeyVisibility) => {
-                            st.api_key_visible = !st.api_key_visible;
-                            self.needs_redraw = true;
-                        }
                         Some(SettingsHit::AiToggle(id)) => {
-                            st.open_dropdown = None;
-                            st.focused_field = None;
+                            st.model_dropdown_open = false;
+                            st.wake_field_focused = false;
+                            st.wake_field_all_selected = false;
                             match id.as_str() {
                                 "computer_use_enabled" => {
                                     self.config.ai.computer_use_enabled =
@@ -2497,11 +2357,6 @@ impl AppState {
                                 }
                                 "restore_cursor" => {
                                     self.config.ai.restore_cursor = !self.config.ai.restore_cursor;
-                                }
-                                "hud_text_enabled" => {
-                                    self.config.ai.hud_text_enabled =
-                                        !self.config.ai.hud_text_enabled;
-                                    self.ai_overlay_dirty = true;
                                 }
                                 "voice_enabled" => {
                                     self.config.ai.voice_enabled = !self.config.ai.voice_enabled;
@@ -2516,10 +2371,6 @@ impl AppState {
                                     self.config.ai.wake_word_enabled =
                                         !self.config.ai.wake_word_enabled;
                                 }
-                                "allow_shell_tool" => {
-                                    self.config.ai.allow_shell_tool =
-                                        !self.config.ai.allow_shell_tool;
-                                }
                                 _ => {}
                             }
                             let _ = self.config.save();
@@ -2529,8 +2380,27 @@ impl AppState {
                         Some(SettingsHit::AiOpenPrompt) => {
                             self.close_overlay();
                             self.ai.hud.prompt_open = true;
-                            self.ai.hud.caret_visible = true;
+                            self.ai.hud.prompt_keyboard_focused = true;
                             self.ai_overlay_dirty = true;
+                        }
+                        Some(SettingsHit::AiOpenOpenCode) => {
+                            match crate::ai::opencode::launch_opencode_tui(&self.config.ai) {
+                                Ok(()) => st.set_status(
+                                    crate::i18n::tr("OpenCode запущен", "OpenCode launched"),
+                                    false,
+                                ),
+                                Err(e) => st.set_status(e, true),
+                            }
+                            self.needs_redraw = true;
+                        }
+                        Some(SettingsHit::AiResetChat) => {
+                            self.ai.clear_history();
+                            self.ai_overlay_dirty = true;
+                            st.set_status(
+                                crate::i18n::tr("Диалог сброшен", "Conversation reset"),
+                                false,
+                            );
+                            self.needs_redraw = true;
                         }
                         Some(SettingsHit::AiInstallGigaAm) => {
                             std::thread::spawn(|| {
@@ -2538,8 +2408,8 @@ impl AppState {
                             });
                             st.set_status(
                                 crate::i18n::tr(
-                                    "Установка GigaAM v4 запущена в фоне…",
-                                    "Installing GigaAM v4 in background…",
+                                    "Установка GigaAM v4 + VAD запущена в фоне…",
+                                    "Installing GigaAM v4 + VAD in background…",
                                 ),
                                 false,
                             );
@@ -2573,9 +2443,10 @@ impl AppState {
                                 self.ai.stop_agent();
                                 self.ai.stop_voice();
                                 self.config.ai = crate::config::AiConfig::default();
-                                st.open_dropdown = None;
-                                st.focused_field = None;
-                                st.field_all_selected = false;
+                                st.model_dropdown_open = false;
+                                st.wake_field_focused = false;
+                                st.wake_field_all_selected = false;
+                                st.wake_words_draft.clear();
                                 let _ = self.config.save();
                                 st.set_status(
                                     crate::i18n::tr("Сброшено по умолчанию", "Reset to defaults"),
@@ -2585,22 +2456,11 @@ impl AppState {
                             }
                         },
                         None => {
-                            if st.open_dropdown.is_some() {
-                                st.open_dropdown = None;
+                            if st.model_dropdown_open || st.wake_field_focused {
+                                st.model_dropdown_open = false;
+                                st.wake_field_focused = false;
+                                st.wake_field_all_selected = false;
                                 self.needs_redraw = true;
-                            } else if st.focused_field.is_some() {
-                                st.focused_field = None;
-                                st.field_all_selected = false;
-                                let _ = self.config.save();
-                                self.needs_redraw = true;
-                            } else {
-                                let inside =
-                                    st.panel_rect.map(|r| r.contains(px, py)).unwrap_or(false);
-                                if !inside {
-                                    self.close_overlay();
-                                } else if st.cancel_recording() {
-                                    self.needs_redraw = true;
-                                }
                             }
                         }
                     }
@@ -3351,7 +3211,8 @@ impl AppState {
                 IpcResponse::ok_data(json!({ "prompt_open": self.ai.hud.prompt_open }))
             }
             IpcCommand::AiAsk { prompt } => {
-                self.ai.hud.prompt_open = false;
+                self.ai.hud.prompt_open = true;
+                self.ai.hud.prompt_keyboard_focused = false;
                 self.ai.start_task(self.config.ai.clone(), prompt);
                 self.ai_overlay_dirty = true;
                 self.sync_ai_surfaces(qh, eq);
@@ -3368,6 +3229,12 @@ impl AppState {
                 self.ai_overlay_dirty = true;
                 self.sync_ai_surfaces(qh, eq);
                 IpcResponse::ok_msg("ai overlay cleared")
+            }
+            IpcCommand::AiReset => {
+                self.ai.clear_history();
+                self.ai_overlay_dirty = true;
+                self.sync_ai_surfaces(qh, eq);
+                IpcResponse::ok_msg("ai history cleared")
             }
             IpcCommand::AiListen { mode } => {
                 match mode.to_ascii_lowercase().as_str() {
@@ -3399,6 +3266,7 @@ impl AppState {
                     Err(e) => IpcResponse::err(e),
                 }
             }
+            IpcCommand::AiTool { name, args } => self.exec_ai_tool(&name, &args, qh, eq),
             IpcCommand::AiStatus => {
                 let virtual_input = match (self.vp_mgr.is_some(), self.vk_mgr.is_some()) {
                     (true, true) => "wlr-virtual-input",
@@ -3406,15 +3274,24 @@ impl AppState {
                     (false, true) => "zwp-virtual-keyboard",
                     (false, false) => self.virtual_input.backend_name(),
                 };
+                let oc_ver = crate::ai::opencode::opencode_version(&self.config.ai.opencode_bin);
+                let effective_model =
+                    crate::ai::opencode::valid_opencode_model_arg(&self.config.ai.model);
                 IpcResponse::ok_data(json!({
-                    "provider": self.config.ai.provider,
+                    "opencode_installed": oc_ver.is_some(),
+                    "opencode_version": oc_ver,
+                    "session_id": self.ai.hud.session_id,
                     "model": self.config.ai.model,
+                    "effective_model": effective_model,
                     "busy": self.ai.hud.busy,
                     "prompt_open": self.ai.hud.prompt_open,
                     "listening": self.ai.is_voice_running(),
                     "annotations": self.ai.hud.annotations.len(),
                     "virtual_input": virtual_input,
                     "gigaam_installed": crate::ai::voice::is_gigaam_installed(),
+                    "gigaam_vad_installed": crate::ai::voice::is_gigaam_vad_installed(),
+                    "openwakeword_installed": crate::ai::voice::is_openwakeword_installed(),
+                    "onnxruntime_installed": crate::ai::voice::is_onnxruntime_installed(),
                 }))
             }
             IpcCommand::Status => {
@@ -3434,8 +3311,6 @@ impl AppState {
                         "ext_data_control": self.ext_data_mgr.is_some(),
                         "wlr_data_control": self.wlr_data_mgr.is_some(),
                         "ext_foreign_toplevel_list": self.ext_toplevel_list.is_some(),
-                        "wlr_foreign_toplevel": self.wlr_toplevel_mgr.is_some(),
-                        "ext_workspace": self.ext_workspace_mgr.is_some(),
                         "virtual_pointer": self.vp_mgr.is_some(),
                         "virtual_keyboard": self.vk_mgr.is_some(),
                     }
@@ -3591,7 +3466,7 @@ fn event_loop(
             state.activate_window_info(&win, &fallback_ws);
         }
 
-        // Blink search/settings/AI caret gently when an input is focused
+        // Blink text carets gently for Overview search or AI bar
         if let ActiveMode::Overview(ov) = &mut state.active_mode {
             if state.last_caret_toggle.elapsed() >= Duration::from_millis(530) {
                 ov.caret_visible = !ov.caret_visible;
@@ -3599,14 +3474,20 @@ fn event_loop(
                 state.needs_redraw = true;
             }
         } else if let ActiveMode::Settings(st) = &mut state.active_mode {
-            if st.focused_field.is_some()
+            if st.poll_opencode_fetch() {
+                state.needs_redraw = true;
+            }
+            if st.wake_field_focused
                 && state.last_caret_toggle.elapsed() >= Duration::from_millis(530)
             {
                 st.caret_visible = !st.caret_visible;
                 state.last_caret_toggle = Instant::now();
                 state.needs_redraw = true;
             }
-        } else if state.ai.hud.prompt_open
+        }
+        if state.ai.hud.prompt_open
+            && state.ai.hud.prompt_keyboard_focused
+            && !state.ai.hud.busy
             && state.last_caret_toggle.elapsed() >= Duration::from_millis(530)
         {
             state.ai.hud.caret_visible = !state.ai.hud.caret_visible;
@@ -3753,21 +3634,26 @@ fn event_loop(
             let d = rep.saturating_duration_since(Instant::now());
             bump(d.as_millis() as i64);
         }
+        let settings_opencode_loading = matches!(
+            &state.active_mode,
+            ActiveMode::Settings(st) if st.is_opencode_loading()
+        );
         let settings_field_focused = matches!(
             &state.active_mode,
-            ActiveMode::Settings(st) if st.focused_field.is_some()
+            ActiveMode::Settings(st) if st.wake_field_focused
         );
+        let ai_prompt_typing =
+            state.ai.hud.prompt_open && state.ai.hud.prompt_keyboard_focused && !state.ai.hud.busy;
         if matches!(state.active_mode, ActiveMode::Overview(_))
             || settings_field_focused
-            || state.ai.hud.prompt_open
+            || ai_prompt_typing
         {
             let next_caret =
                 Duration::from_millis(530).saturating_sub(state.last_caret_toggle.elapsed());
             bump(next_caret.as_millis() as i64);
         }
-        if let Some(exp) = state.ai.hud.response_expires_at {
-            let d = exp.saturating_duration_since(Instant::now());
-            bump(d.as_millis() as i64);
+        if settings_opencode_loading {
+            bump(40);
         }
         if state.config.wallpaper_engine.sync_steam_ui && state.wpe_steam_config_path.is_some() {
             bump(1000);

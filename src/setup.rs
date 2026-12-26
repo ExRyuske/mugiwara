@@ -7,10 +7,6 @@ use std::path::{Path, PathBuf};
 pub enum TargetCompositor {
     HyprlandLua,
     HyprlandConf,
-    Sway,
-    Niri,
-    Kde,
-    Gnome,
 }
 
 impl TargetCompositor {
@@ -19,12 +15,8 @@ impl TargetCompositor {
             "auto" => Ok(None),
             "hyprland-lua" | "hypr-lua" => Ok(Some(Self::HyprlandLua)),
             "hyprland-conf" | "hyprland" | "hypr" => Ok(Some(Self::HyprlandConf)),
-            "sway" => Ok(Some(Self::Sway)),
-            "niri" => Ok(Some(Self::Niri)),
-            "kde" | "plasma" => Ok(Some(Self::Kde)),
-            "gnome" => Ok(Some(Self::Gnome)),
             other => Err(format!(
-                "unknown compositor '{other}' (expected: auto, hyprland-lua, hyprland-conf, sway, niri, kde, gnome)"
+                "unknown compositor '{other}' (expected: auto, hyprland-lua, hyprland-conf)"
             )),
         }
     }
@@ -32,29 +24,10 @@ impl TargetCompositor {
     pub fn detect() -> Self {
         let cfg = config_home();
         if cfg.join("hypr/hyprland.lua").is_file() {
-            return Self::HyprlandLua;
+            Self::HyprlandLua
+        } else {
+            Self::HyprlandConf
         }
-        if cfg.join("hypr/hyprland.conf").is_file()
-            || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-        {
-            return Self::HyprlandConf;
-        }
-        if env::var_os("SWAYSOCK").is_some() || cfg.join("sway/config").is_file() {
-            return Self::Sway;
-        }
-        if env::var_os("NIRI_SOCKET").is_some() || cfg.join("niri/config.kdl").is_file() {
-            return Self::Niri;
-        }
-        let desktop = env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_lowercase();
-        if desktop.contains("kde") || desktop.contains("plasma") {
-            return Self::Kde;
-        }
-        if desktop.contains("gnome") {
-            return Self::Gnome;
-        }
-        Self::HyprlandLua
     }
 }
 
@@ -220,7 +193,7 @@ hl.config({{
     }},
     misc = {{
         new_float_force_onscreen = true,
-        on_focus_under_fullscreen = 2,
+        on_focus_under_fullscreen = 1,
     }},
 }})
 
@@ -307,6 +280,7 @@ hl.unbind("SUPER + SHIFT + Tab")
 hl.unbind("ALT + Tab")
 hl.unbind("ALT + SHIFT + Tab")
 hl.unbind("SUPER + Q")
+hl.unbind("SUPER + Space")
 hl.unbind("{sc_overview}")
 hl.unbind("{sc_sw_next}")
 hl.unbind("{sc_sw_prev}")
@@ -338,7 +312,7 @@ hl.bind("SUPER + mouse:273", hl.dsp.window.resize())
 hl.curve("strawhatZoom", {{ type = "bezier", points = {{ {{0.23, 1}}, {{0.32, 1}} }} }})
 hl.config({{
     binds = {{ scroll_event_delay = 0 }},
-    cursor = {{ zoom_rigid = false, zoom_detached_camera = true }},
+    cursor = {{ zoom_rigid = false, zoom_detached_camera = true, no_warps = true }},
     layers = {{
         allow_new_top_layers_over_existing_fullscreen = true,
     }},
@@ -441,7 +415,7 @@ input {{
 }}
 misc {{
     new_float_force_onscreen = true
-    on_focus_under_fullscreen = 2
+    on_focus_under_fullscreen = 1
 }}
 
 windowrulev2 = float, class:^.+$
@@ -491,6 +465,7 @@ unbind = SUPER SHIFT, Tab
 unbind = ALT, Tab
 unbind = ALT SHIFT, Tab
 unbind = SUPER, Q
+unbind = SUPER, Space
 
 # 1. Overview; double-tap SUPER -> App Grid
 {ov_bind} = {ov_m}, {ov_k}, exec, $strawhat super
@@ -513,6 +488,7 @@ binds {{
 cursor {{
     zoom_rigid = false
     zoom_detached_camera = true
+    no_warps = true
 }}
 {decoration_conf}{misc_focus_conf}animation = zoomFactor, 1, 2, default
 bind = SUPER, mouse_up, exec, $strawhat zoom in
@@ -535,137 +511,6 @@ exec-once = $strawhat daemon
     )
 }
 
-pub fn render_sway_conf(bin: &str, floating_mode: bool, shortcuts: &ShortcutsConfig) -> String {
-    let sc_ov = ShortcutsConfig::format_sway(&shortcuts.overview);
-    let sc_sn = ShortcutsConfig::format_sway(&shortcuts.switcher_next);
-    let sc_sp = ShortcutsConfig::format_sway(&shortcuts.switcher_prev);
-    let sc_an = ShortcutsConfig::format_sway(&shortcuts.app_switcher_next);
-    let sc_ap = ShortcutsConfig::format_sway(&shortcuts.app_switcher_prev);
-    let sc_ai = ShortcutsConfig::format_sway(&shortcuts.ai_assistant);
-    let sc_ss = ShortcutsConfig::format_sway(&shortcuts.screenshot_region);
-    let sc_oc = ShortcutsConfig::format_sway(&shortcuts.screenshot_ocr);
-    let sc_cl = ShortcutsConfig::format_sway(&shortcuts.close_window);
-    let sc_sl = ShortcutsConfig::format_sway(&shortcuts.snap_left);
-    let sc_sr = ShortcutsConfig::format_sway(&shortcuts.snap_right);
-    let sc_mx = ShortcutsConfig::format_sway(&shortcuts.maximize);
-    let sc_mn = ShortcutsConfig::format_sway(&shortcuts.minimize_or_restore);
-    let ov_flag = if sc_ov.ends_with("Super_L") || sc_ov.ends_with("Super_R") {
-        "--release "
-    } else {
-        ""
-    };
-    let window_mgmt = if floating_mode {
-        format!(
-            r#"
-# 5. Windows-style non-tiling floating window management
-default_border normal 2
-for_window [app_id=".*"] floating enable
-for_window [class=".*"] floating enable
-focus_follows_mouse no
-
-bindsym {sc_sl} exec {bin} window snap-left
-bindsym {sc_sr} exec {bin} window snap-right
-bindsym {sc_mx} exec {bin} window maximize
-bindsym {sc_mn} exec {bin} window restore-or-minimize
-"#
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        r#"# Generated by `strawhat setup`
-# Include in ~/.config/sway/config via: include ~/.config/sway/strawhat.conf
-
-# 1. Overview; double-tap SUPER -> App Grid
-bindsym {ov_flag}{sc_ov} exec {bin} super
-bindsym {sc_sn} exec {bin} switcher next --hold
-bindsym {sc_sp} exec {bin} switcher prev --hold
-bindsym {sc_an} exec {bin} switcher next --hold --same-app
-bindsym {sc_ap} exec {bin} switcher prev --hold --same-app
-bindsym {sc_ai} exec {bin} ai toggle
-bindsym {sc_cl} exec {bin} window close
-
-# 2. KDE-style move/resize (native Sway)
-floating_modifier Mod4 normal
-
-# 3. Zoom with SUPER + Mouse Wheel (uses strawhat magnifier fallback on Sway)
-bindsym Mod4+button4 exec {bin} zoom in
-bindsym Mod4+button5 exec {bin} zoom out
-bindsym Mod4+button2 exec {bin} zoom reset
-
-# 4. Windows-style region screenshot -> clipboard + Pictures/Screenshots
-bindsym {sc_ss} exec {bin} screenshot
-bindsym {sc_oc} exec {bin} screenshot ocr
-{window_mgmt}
-# Start daemon
-exec {bin} daemon
-"#
-    )
-}
-
-pub fn render_niri_kdl(bin: &str, shortcuts: &ShortcutsConfig) -> String {
-    let sc_sn = ShortcutsConfig::format_niri(&shortcuts.switcher_next);
-    let sc_sp = ShortcutsConfig::format_niri(&shortcuts.switcher_prev);
-    let sc_an = ShortcutsConfig::format_niri(&shortcuts.app_switcher_next);
-    let sc_ap = ShortcutsConfig::format_niri(&shortcuts.app_switcher_prev);
-    let sc_ai = ShortcutsConfig::format_niri(&shortcuts.ai_assistant);
-    let sc_ss = ShortcutsConfig::format_niri(&shortcuts.screenshot_region);
-    let sc_oc = ShortcutsConfig::format_niri(&shortcuts.screenshot_ocr);
-    let sc_cl = ShortcutsConfig::format_niri(&shortcuts.close_window);
-    format!(
-        r#"// Generated by `strawhat setup`
-// Include or paste into ~/.config/niri/config.kdl
-
-spawn-at-startup "{bin}" "daemon"
-
-binds {{
-    {sc_ss} {{ spawn "{bin}" "screenshot"; }}
-    {sc_oc} {{ spawn "{bin}" "screenshot" "ocr"; }}
-    {sc_cl} {{ spawn "{bin}" "window" "close"; }}
-    Mod+Space   {{ spawn "{bin}" "super"; }}
-    {sc_sn} {{ spawn "{bin}" "switcher" "next" "--hold"; }}
-    {sc_sp} {{ spawn "{bin}" "switcher" "prev" "--hold"; }}
-    {sc_an} {{ spawn "{bin}" "switcher" "next" "--hold" "--same-app"; }}
-    {sc_ap} {{ spawn "{bin}" "switcher" "prev" "--hold" "--same-app"; }}
-    {sc_ai} {{ spawn "{bin}" "ai" "toggle"; }}
-    Mod+WheelScrollUp   cooldown-ms=0 {{ spawn "{bin}" "zoom" "in"; }}
-    Mod+WheelScrollDown cooldown-ms=0 {{ spawn "{bin}" "zoom" "out"; }}
-    Mod+MouseMiddle     {{ spawn "{bin}" "zoom" "reset"; }}
-}}
-"#
-    )
-}
-
-pub fn render_desktop_instructions(target: TargetCompositor, bin: &str) -> String {
-    match target {
-        TargetCompositor::Kde => format!(
-            r#"# KDE Plasma setup for strawhat
-# Autostart daemon via ~/.config/autostart/strawhat.desktop:
-#   Exec={bin} daemon
-#
-# Recommended shortcuts (System Settings -> Shortcuts -> Custom Commands):
-#   Overview / App Grid: {bin} super
-#   Region Screenshot:   {bin} screenshot  (Meta+Shift+S)
-#   Zoom In / Out:       KDE native Meta+= / Meta+- (or bind {bin} zoom in/out)
-#   Move / Resize:       KDE native Meta+LMB / Meta+RMB (already built-in!)
-"#
-        ),
-        TargetCompositor::Gnome => format!(
-            r#"# GNOME setup for strawhat
-# Autostart daemon via ~/.config/autostart/strawhat.desktop:
-#   Exec={bin} daemon
-#
-# Notes:
-#   - Overview / App Grid: GNOME native Super (or bind {bin} super to a custom key)
-#   - Move / Resize:       gsettings set org.gnome.desktop.wm.preferences mouse-button-modifier '<Super>'
-#   - Zoom:                {bin} zoom in / out (uses org.gnome.desktop.a11y.magnifier)
-#   - Region Screenshot:   bind Super+Shift+S -> {bin} screenshot
-"#
-        ),
-        _ => String::new(),
-    }
-}
-
 pub fn run_setup(compositor_arg: &str, mode_arg: &str, apply: bool) -> Result<(), String> {
     let config = Config::load();
     run_setup_with_config(compositor_arg, mode_arg, apply, &config)
@@ -675,8 +520,6 @@ pub fn apply_and_reload_config(config: &Config) -> Result<(), String> {
     run_setup_with_config("auto", &config.window_mode, true, config)?;
     if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let _ = std::process::Command::new("hyprctl").arg("reload").status();
-    } else if env::var_os("SWAYSOCK").is_some() {
-        let _ = std::process::Command::new("swaymsg").arg("reload").status();
     }
     Ok(())
 }
@@ -699,7 +542,6 @@ pub fn run_setup_with_config(
     let target = TargetCompositor::parse(compositor_arg)?.unwrap_or_else(TargetCompositor::detect);
     let bin = resolved_bin_path();
     let cfg = config_home();
-    let shortcuts = &config.shortcuts;
 
     match target {
         TargetCompositor::HyprlandLua => {
@@ -748,57 +590,6 @@ pub fn run_setup_with_config(
                 enable_csd_window_buttons();
             }
             println!("Run `hyprctl reload` to activate keybinds.");
-        }
-        TargetCompositor::Sway => {
-            let content = render_sway_conf(&bin, floating_mode, shortcuts);
-            if !apply {
-                print!("{content}");
-                return Ok(());
-            }
-            let dest = cfg.join("sway/strawhat.conf");
-            write_file_parent(&dest, &content)?;
-            let main_conf = cfg.join("sway/config");
-            ensure_line_in_file(
-                &main_conf,
-                "strawhat.conf",
-                &format!("\ninclude {}\n", dest.display()),
-                "config.bak.strawhat",
-            )?;
-            if floating_mode {
-                enable_csd_window_buttons();
-            }
-            println!("Installed Sway config: {}", dest.display());
-        }
-        TargetCompositor::Niri => {
-            let content = render_niri_kdl(&bin, shortcuts);
-            if !apply {
-                print!("{content}");
-                return Ok(());
-            }
-            let dest = cfg.join("niri/strawhat.kdl");
-            write_file_parent(&dest, &content)?;
-            if floating_mode {
-                enable_csd_window_buttons();
-            }
-            println!("Installed Niri snippet: {}", dest.display());
-            println!("Add its contents or include it from ~/.config/niri/config.kdl.");
-        }
-        TargetCompositor::Kde | TargetCompositor::Gnome => {
-            let content = render_desktop_instructions(target, &bin);
-            if !apply {
-                print!("{content}");
-                return Ok(());
-            }
-            let desktop_path = cfg.join("autostart/strawhat.desktop");
-            let entry = format!(
-                "[Desktop Entry]\nType=Application\nName=Strawhat\nExec={bin} daemon\nX-GNOME-Autostart-enabled=true\n"
-            );
-            write_file_parent(&desktop_path, &entry)?;
-            if floating_mode && target == TargetCompositor::Gnome {
-                enable_csd_window_buttons();
-            }
-            println!("Installed autostart entry: {}", desktop_path.display());
-            print!("{content}");
         }
     }
     Ok(())
@@ -943,7 +734,6 @@ mod tests {
     #[test]
     fn generates_expected_configs() {
         let cfg = Config::default();
-        let sc = &cfg.shortcuts;
         let lua = render_hyprland_lua("/home/u/.local/bin/strawhat", true, &cfg);
         assert!(lua.contains("hl.unbind(\"SUPER + mouse_down\")"));
         assert!(lua.contains("hl.unbind(\"SUPER + SHIFT + S\")"));
@@ -982,7 +772,9 @@ mod tests {
         assert!(lua.contains("switcher prev --hold"));
         assert!(lua.contains("SUPER + code:49"));
         assert!(lua.contains("switcher next --hold --same-app"));
-        assert!(lua.contains("CTRL + Space"));
+        assert!(lua.contains("SUPER + Space"));
+        assert!(lua.contains("no_warps = true"));
+        assert!(lua.contains("on_focus_under_fullscreen = 1"));
         assert!(lua.contains("ai toggle"));
         assert!(lua.contains("strawhat-ai"));
         assert!(lua.contains("strawhat-wallpaper"));
@@ -1018,22 +810,12 @@ mod tests {
         assert!(conf.contains("ALT, Tab"));
         assert!(conf.contains("ALT SHIFT, Tab"));
         assert!(conf.contains("SUPER, code:49"));
-        assert!(conf.contains("CTRL, Space"));
+        assert!(conf.contains("SUPER, Space"));
+        assert!(conf.contains("no_warps = true"));
+        assert!(conf.contains("on_focus_under_fullscreen = 1"));
 
         let conf_off = render_hyprland_conf("strawhat", true, &cfg_off);
         assert!(!conf_off.contains("active_opacity = 1.0"));
         assert!(!conf_off.contains("focus_on_activate = true"));
-
-        let sway = render_sway_conf("strawhat", true, sc);
-        assert!(sway.contains("floating_modifier Mod4 normal"));
-        assert!(sway.contains("floating enable"));
-        assert!(sway.contains("default_border normal 2"));
-        assert!(sway.contains("Mod1+Tab"));
-        assert!(sway.contains("Mod4+grave"));
-
-        let niri = render_niri_kdl("strawhat", sc);
-        assert!(niri.contains("spawn-at-startup"));
-        assert!(niri.contains("Alt+Tab"));
-        assert!(niri.contains("Mod+Grave"));
     }
 }

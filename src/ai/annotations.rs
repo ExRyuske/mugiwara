@@ -137,40 +137,50 @@ impl Default for AiCursorVisual {
 #[derive(Debug, Clone, Default)]
 pub struct AiHudState {
     pub prompt_open: bool,
+    pub prompt_collapsed: bool,
+    pub prompt_keyboard_focused: bool,
     pub prompt_text: String,
     pub prompt_all_selected: bool,
+    pub prompt_x: Option<i32>,
+    pub prompt_y: Option<i32>,
+    pub prompt_w: u32,
+    pub prompt_h: u32,
+    /// OpenCode persistent session ID (single hidden conversation on OpenCode's backend).
+    pub session_id: Option<String>,
+    /// Compact latest reply or error shown inside the small bar until next prompt/reset.
+    pub latest_reply: String,
+    pub latest_reply_is_error: bool,
+    pub reply_scroll_y: f32,
+    pub max_reply_scroll_y: f32,
     pub status_line: String,
-    pub response_text: String,
     pub busy: bool,
     pub listening: bool,
     pub wake_active: bool,
-    pub step_info: String,
     pub annotations: Vec<AnnotationItem>,
     pub ai_cursor: AiCursorVisual,
-    pub response_expires_at: Option<Instant>,
     pub caret_visible: bool,
 }
 
 impl AiHudState {
-    /// Returns true if the click-through full-screen overlay should be mapped.
-    /// When false, the daemon destroys `strawhat-ai-overlay` completely (0% overhead, VRR intact).
+    /// Returns true if the click-through full-screen overlay should be mapped (drawings/cursor only).
     pub fn has_overlay_visuals(&self) -> bool {
-        !self.annotations.is_empty()
-            || self.ai_cursor.visible
-            || !self.response_text.trim().is_empty()
-            || !self.status_line.trim().is_empty()
-            || self.busy
-            || self.wake_active
+        !self.annotations.is_empty() || self.ai_cursor.visible
+    }
+
+    /// Returns true if the ultra-compact AI bar (or collapsed pill) should be mapped.
+    pub fn has_prompt_window(&self) -> bool {
+        self.prompt_open || self.prompt_collapsed || self.listening || self.busy || self.wake_active
     }
 
     pub fn clear_visuals(&mut self) {
         self.annotations.clear();
         self.ai_cursor.visible = false;
         self.ai_cursor.clicking = false;
-        self.response_text.clear();
+        self.latest_reply.clear();
+        self.latest_reply_is_error = false;
+        self.reply_scroll_y = 0.0;
+        self.max_reply_scroll_y = 0.0;
         self.status_line.clear();
-        self.step_info.clear();
-        self.response_expires_at = None;
     }
 }
 

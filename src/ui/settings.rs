@@ -18,118 +18,6 @@ pub enum SettingsTab {
     Assistant,
 }
 
-#[allow(clippy::enum_variant_names)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsTextField {
-    AiModel,
-    AiBaseUrl,
-    AiApiKey,
-    AiCustomCli,
-    AiWakeWords,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsDropdown {
-    AiProvider,
-}
-
-pub const AI_PROVIDERS: &[(&str, &str, &str, &str)] = &[
-    ("openai", "OpenAI (API)", "OpenAI (API)", "gpt-4o"),
-    (
-        "openai-compat",
-        "OpenAI-совм. (OpenRouter, DeepSeek…)",
-        "OpenAI-compat (OpenRouter, DeepSeek…)",
-        "gpt-4o-mini",
-    ),
-    (
-        "anthropic",
-        "Anthropic Claude (API)",
-        "Anthropic Claude (API)",
-        "claude-sonnet-4-20250514",
-    ),
-    (
-        "gemini",
-        "Google Gemini (API)",
-        "Google Gemini (API)",
-        "gemini-2.5-flash",
-    ),
-    (
-        "ollama",
-        "Ollama (локально)",
-        "Ollama (local)",
-        "llama3.2-vision",
-    ),
-    (
-        "codex-cli",
-        "Codex CLI (подписка)",
-        "Codex CLI (subscription)",
-        "codex",
-    ),
-    (
-        "claude-cli",
-        "Claude Code CLI (подписка)",
-        "Claude Code CLI (subscription)",
-        "claude",
-    ),
-    (
-        "gemini-cli",
-        "Gemini CLI (подписка)",
-        "Gemini CLI (subscription)",
-        "gemini",
-    ),
-    (
-        "custom-cli",
-        "Своя CLI-команда",
-        "Custom CLI command",
-        "custom",
-    ),
-];
-
-pub fn provider_label(id: &str) -> &'static str {
-    for &(pid, ru, en, _) in AI_PROVIDERS {
-        if pid == id {
-            return tr(ru, en);
-        }
-    }
-    tr("OpenAI-совм.", "OpenAI-compat")
-}
-
-pub fn provider_default_model(id: &str) -> &'static str {
-    for &(pid, _, _, model) in AI_PROVIDERS {
-        if pid == id {
-            return model;
-        }
-    }
-    "gpt-4o-mini"
-}
-
-pub fn is_known_default_model(model: &str) -> bool {
-    let trimmed = model.trim();
-    trimmed.is_empty() || AI_PROVIDERS.iter().any(|(_, _, _, m)| *m == trimmed)
-}
-
-pub fn visible_ai_fields(provider: &str) -> Vec<SettingsTextField> {
-    let p = provider.to_ascii_lowercase();
-    let mut fields = vec![SettingsTextField::AiModel];
-    if matches!(
-        p.as_str(),
-        "openai" | "openai-compat" | "anthropic" | "gemini" | "ollama"
-    ) {
-        fields.push(SettingsTextField::AiBaseUrl);
-    }
-    if matches!(
-        p.as_str(),
-        "openai" | "openai-compat" | "anthropic" | "gemini"
-    ) {
-        fields.push(SettingsTextField::AiApiKey);
-    }
-    if p == "custom-cli" {
-        fields.push(SettingsTextField::AiCustomCli);
-    }
-    fields.push(SettingsTextField::AiWakeWords);
-    fields
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsHit {
     Close,
@@ -141,17 +29,20 @@ pub enum SettingsHit {
     WpeSyncNow,
     WpeStop,
     WpeToggleSteamSync,
-    AiProviderDropdown,
-    AiSelectProvider(String),
-    AiTextField(SettingsTextField),
-    AiToggleApiKeyVisibility,
+    AiModelDropdown,
+    AiSelectModel(String),
+    AiWakeWordsField,
     AiToggle(String),
     AiOpenPrompt,
+    AiOpenOpenCode,
+    AiResetChat,
     AiInstallGigaAm,
     AiClearScreen,
     ResetDefaults,
     Done,
 }
+
+type OpenCodeFetchResult = (Option<String>, Result<Vec<String>, String>);
 
 pub struct SettingsState {
     pub tab: SettingsTab,
@@ -164,15 +55,24 @@ pub struct SettingsState {
     pub anim_progress: f32,
     pub panel_rect: Option<RectF>,
     pub hit_regions: Vec<(RectF, SettingsHit)>,
-    pub open_dropdown: Option<SettingsDropdown>,
-    pub focused_field: Option<SettingsTextField>,
-    pub field_all_selected: bool,
-    pub api_key_visible: bool,
-    pub caret_visible: bool,
     pub wpe_loaded: bool,
     pub wpe_steam_ui_available: bool,
     pub wpe_engine_cli_available: bool,
     pub wpe_steam_state: Option<SteamWpeState>,
+    pub opencode_version: Option<String>,
+    pub opencode_checked: bool,
+    pub opencode_models: Vec<String>,
+    pub opencode_models_loading: bool,
+    pub opencode_models_err: Option<String>,
+    pub model_dropdown_open: bool,
+    pub model_dropdown_scroll_y: f32,
+    pub model_dropdown_max_scroll_y: f32,
+    pub model_dropdown_rect: Option<RectF>,
+    pub wake_field_focused: bool,
+    pub wake_field_all_selected: bool,
+    pub caret_visible: bool,
+    pub wake_words_draft: String,
+    opencode_fetch_rx: Option<std::sync::mpsc::Receiver<OpenCodeFetchResult>>,
 }
 
 impl SettingsState {
@@ -188,16 +88,84 @@ impl SettingsState {
             anim_progress: 0.0,
             panel_rect: None,
             hit_regions: Vec::new(),
-            open_dropdown: None,
-            focused_field: None,
-            field_all_selected: false,
-            api_key_visible: false,
-            caret_visible: true,
             wpe_loaded: false,
             wpe_steam_ui_available: false,
             wpe_engine_cli_available: false,
             wpe_steam_state: None,
+            opencode_version: None,
+            opencode_checked: false,
+            opencode_models: Vec::new(),
+            opencode_models_loading: false,
+            opencode_models_err: None,
+            model_dropdown_open: false,
+            model_dropdown_scroll_y: 0.0,
+            model_dropdown_max_scroll_y: 0.0,
+            model_dropdown_rect: None,
+            wake_field_focused: false,
+            wake_field_all_selected: false,
+            caret_visible: true,
+            wake_words_draft: String::new(),
+            opencode_fetch_rx: None,
         }
+    }
+
+    pub fn ensure_opencode_loaded(&mut self, config: &Config) {
+        if !self.opencode_checked && !self.opencode_models_loading {
+            self.start_opencode_fetch(config);
+        }
+    }
+
+    pub fn start_opencode_fetch(&mut self, config: &Config) {
+        let ai_cfg = config.ai.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.opencode_fetch_rx = Some(rx);
+        self.opencode_models_loading = true;
+        self.opencode_models_err = None;
+        std::thread::spawn(move || {
+            let ver = crate::ai::opencode::opencode_version(&ai_cfg.opencode_bin);
+            let models = if ver.is_some() {
+                crate::ai::opencode::list_opencode_models(&ai_cfg)
+            } else {
+                Err(tr("OpenCode не установлен", "OpenCode not installed").to_string())
+            };
+            let _ = tx.send((ver, models));
+        });
+    }
+
+    pub fn poll_opencode_fetch(&mut self) -> bool {
+        let Some(rx) = self.opencode_fetch_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((ver, models_res)) => {
+                self.opencode_version = ver;
+                self.opencode_checked = true;
+                self.opencode_models_loading = false;
+                match models_res {
+                    Ok(models) => {
+                        self.opencode_models = models;
+                        self.opencode_models_err = None;
+                    }
+                    Err(err) => {
+                        self.opencode_models_err = Some(err);
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.opencode_fetch_rx = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.opencode_checked = true;
+                self.opencode_models_loading = false;
+                false
+            }
+        }
+    }
+
+    pub fn is_opencode_loading(&self) -> bool {
+        self.opencode_fetch_rx.is_some()
     }
 
     pub fn ensure_wpe_loaded(&mut self) {
@@ -223,9 +191,11 @@ impl SettingsState {
         if self.tab != tab {
             self.tab = tab;
             self.recording_id = None;
-            self.open_dropdown = None;
-            self.focused_field = None;
-            self.field_all_selected = false;
+            self.model_dropdown_open = false;
+            self.model_dropdown_scroll_y = 0.0;
+            self.model_dropdown_rect = None;
+            self.wake_field_focused = false;
+            self.wake_field_all_selected = false;
             self.selected_idx = 0;
             self.scroll_y = 0.0;
             self.status_msg = None;
@@ -241,8 +211,9 @@ impl SettingsState {
     }
 
     pub fn start_recording(&mut self, id: String) {
-        self.open_dropdown = None;
-        self.focused_field = None;
+        self.model_dropdown_open = false;
+        self.wake_field_focused = false;
+        self.wake_field_all_selected = false;
         self.recording_id = Some(id);
         self.status_msg = None;
     }
@@ -278,7 +249,11 @@ impl SettingsState {
         if self.tab == SettingsTab::Wallpapers {
             self.ensure_wpe_loaded();
         }
+        if self.tab == SettingsTab::Assistant {
+            self.ensure_opencode_loaded(config);
+        }
         self.hit_regions.clear();
+        self.model_dropdown_rect = None;
         let sw = pixmap.width() as f32;
         let sh = pixmap.height() as f32;
         let s = scale.max(1.0);
@@ -528,7 +503,7 @@ impl SettingsState {
         };
 
         // Pixel-perfect offscreen viewport clipping: rows can NEVER bleed into tabs or footer!
-        let mut open_anchor: Option<(SettingsDropdown, RectF)> = None;
+        let mut model_dropdown_anchor: Option<RectF> = None;
         let cw = list_w.ceil().max(1.0) as u32;
         let ch = list_h.ceil().max(1.0) as u32;
         if let Some(mut content_pm) = Pixmap::new(cw, ch) {
@@ -574,7 +549,7 @@ impl SettingsState {
                     );
                 }
                 SettingsTab::Assistant => {
-                    open_anchor = self.render_assistant_tab(
+                    model_dropdown_anchor = self.render_assistant_tab(
                         &mut content_pm,
                         ps,
                         eff_w,
@@ -722,9 +697,8 @@ impl SettingsState {
             );
         }
 
-        // Floating dropdown popup rendered LAST on top of everything!
-        if let Some((_kind, anchor)) = open_anchor {
-            self.render_dropdown_popup(pixmap, ps, py, ph, anchor, text, config);
+        if let Some(anchor) = model_dropdown_anchor {
+            self.render_model_dropdown_popup(pixmap, ps, py, ph, anchor, text, config);
         }
     }
 
@@ -745,17 +719,16 @@ impl SettingsState {
                 112.0 * ps + 10.0 * ps + 38.0 * ps + 10.0 * ps + row_h + 34.0 * ps
             }
             SettingsTab::Assistant => {
-                let fields = visible_ai_fields(&config.ai.provider);
-                let conn_fields_count = fields
-                    .iter()
-                    .filter(|f| **f != SettingsTextField::AiWakeWords)
-                    .count();
-                // Provider dropdown + visible connection text fields + hint
-                let mut h =
-                    row_h + gap + conn_fields_count as f32 * (row_h + gap) + 20.0 * ps + gap;
-                // 6 toggles + wake words + 3-btn bar
-                h += 6.0 * (row_h + gap) + row_h + 12.0 * ps + 36.0 * ps + 8.0 * ps;
-                h
+                // OpenCode status card + Model dropdown + 4 toggles + Wake words + 2 button rows
+                76.0 * ps
+                    + 10.0 * ps
+                    + (row_h + gap)
+                    + 4.0 * (row_h + gap)
+                    + (row_h + 12.0 * ps)
+                    + 36.0 * ps
+                    + 8.0 * ps
+                    + 34.0 * ps
+                    + 8.0 * ps
             }
         }
     }
@@ -1388,28 +1361,142 @@ impl SettingsState {
         mut y: f32,
         text: &mut TextRenderer,
         config: &Config,
-    ) -> Option<(SettingsDropdown, RectF)> {
+    ) -> Option<RectF> {
+        let mut dropdown_anchor = None;
         let row_h = 46.0 * ps;
         let gap = 7.0 * ps;
-        let mut open_anchor = None;
 
-        // Provider dropdown
-        let r_prov = RectF {
+        // OpenCode backend status card
+        let card_h = 76.0 * ps;
+        let card = RectF {
+            x: 0.0,
+            y,
+            w: eff_w,
+            h: card_h,
+        };
+        fill_rounded_rect(
+            pm,
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            12.0 * ps,
+            theme::surface(),
+        );
+        stroke_rounded_rect(
+            pm,
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            12.0 * ps,
+            1.0 * ps,
+            theme::border_subtle(),
+        );
+
+        let oc_ok = self.opencode_version.is_some();
+        let dot_col = if oc_ok {
+            Color::from_rgba8(64, 212, 134, 255)
+        } else {
+            theme::danger()
+        };
+        draw_circle(
+            pm,
+            card.x + 18.0 * ps,
+            card.y + 22.0 * ps,
+            4.5 * ps,
+            dot_col,
+        );
+        let oc_title = match &self.opencode_version {
+            Some(ver) => {
+                let clean = ver
+                    .strip_prefix("opencode ")
+                    .or_else(|| ver.strip_prefix("OpenCode "))
+                    .unwrap_or(ver);
+                format!("OpenCode {clean}")
+            }
+            None => tr("OpenCode не установлен", "OpenCode not installed").to_string(),
+        };
+        text.draw(
+            pm,
+            &oc_title,
+            card.x + 30.0 * ps,
+            card.y + 26.5 * ps,
+            13.0 * ps,
+            theme::text(),
+            true,
+        );
+        let sid = crate::ai::opencode::load_session_id().unwrap_or_else(|| "—".to_string());
+        let badge = format!(
+            "MCP: strawhat · session: {}",
+            sid.chars().take(18).collect::<String>()
+        );
+        let bw = text.measure(&badge, 10.0 * ps, false) + 14.0 * ps;
+        fill_rounded_rect(
+            pm,
+            card.x + card.w - bw - 12.0 * ps,
+            card.y + 12.0 * ps,
+            bw,
+            20.0 * ps,
+            10.0 * ps,
+            theme::card_bg(),
+        );
+        text.draw_centered(
+            pm,
+            &badge,
+            card.x + card.w - bw * 0.5 - 12.0 * ps,
+            card.y + 25.5 * ps,
+            10.0 * ps,
+            theme::text_muted(),
+            false,
+        );
+        let sub = if oc_ok {
+            tr(
+                "Все модели, ключи, авторизация и история хранятся в OpenCode (единая скрытая сессия).",
+                "Models, keys, auth, and conversation history are managed by OpenCode (single hidden session).",
+            )
+        } else {
+            tr(
+                "Установите OpenCode: sudo pacman -S opencode (или https://opencode.ai)",
+                "Install OpenCode: sudo pacman -S opencode (or https://opencode.ai)",
+            )
+        };
+        let sub_disp = text.ellipsize(sub, card.w - 28.0 * ps, 11.0 * ps, false);
+        text.draw(
+            pm,
+            &sub_disp,
+            card.x + 14.0 * ps,
+            card.y + 56.0 * ps,
+            11.0 * ps,
+            theme::text_muted(),
+            false,
+        );
+        y += card_h + 10.0 * ps;
+
+        // OpenCode model droplist (auto-fetched from `opencode models`)
+        let r_model = RectF {
             x: 0.0,
             y,
             w: eff_w,
             h: row_h,
         };
-        let prov_open = self.open_dropdown == Some(SettingsDropdown::AiProvider);
-        let prov_hov = matches!(self.hover, Some(SettingsHit::AiProviderDropdown));
-        let prov_trig = draw_dropdown_row(
+        let sel_label =
+            if let Some(m) = crate::ai::opencode::valid_opencode_model_arg(&config.ai.model) {
+                m.to_string()
+            } else if self.opencode_models_loading && self.opencode_models.is_empty() {
+                tr("Загрузка моделей…", "Loading models…").to_string()
+            } else {
+                tr("По умолчанию (OpenCode)", "Default (OpenCode)").to_string()
+            };
+        let m_hov = matches!(self.hover, Some(SettingsHit::AiModelDropdown));
+        let m_trig = draw_dropdown_row(
             pm,
             ps,
-            r_prov,
-            tr("Провайдер", "Provider"),
-            provider_label(&config.ai.provider),
-            prov_open,
-            prov_hov,
+            r_model,
+            tr("Модель OpenCode", "OpenCode model"),
+            &sel_label,
+            self.model_dropdown_open,
+            m_hov,
             text,
         );
         push_clipped_hit(
@@ -1417,242 +1504,25 @@ impl SettingsState {
             list_x,
             list_top,
             list_h,
-            prov_trig,
-            SettingsHit::AiProviderDropdown,
+            m_trig,
+            SettingsHit::AiModelDropdown,
         );
-        if prov_open {
-            open_anchor = Some((
-                SettingsDropdown::AiProvider,
-                RectF {
-                    x: list_x + prov_trig.x,
-                    y: list_top + prov_trig.y,
-                    w: prov_trig.w,
-                    h: prov_trig.h,
-                },
-            ));
+        if self.model_dropdown_open {
+            dropdown_anchor = Some(RectF {
+                x: list_x + m_trig.x,
+                y: list_top + m_trig.y,
+                w: m_trig.w,
+                h: m_trig.h,
+            });
         }
         y += row_h + gap;
-
-        let fields = visible_ai_fields(&config.ai.provider);
-        let env_has_key = config.ai.api_key.trim().is_empty()
-            && !crate::ai::providers::resolve_api_key(&config.ai).is_empty();
-        let wake_joined = config.ai.wake_words.join(", ");
-
-        for field in fields.iter().copied() {
-            if field == SettingsTextField::AiWakeWords {
-                continue;
-            }
-            let r = RectF {
-                x: 0.0,
-                y,
-                w: eff_w,
-                h: row_h,
-            };
-            let focused = self.focused_field == Some(field);
-            let hov = self.hover.as_ref() == Some(&SettingsHit::AiTextField(field));
-            match field {
-                SettingsTextField::AiModel => {
-                    let input_r = draw_text_field_row(
-                        pm,
-                        ps,
-                        r,
-                        tr("Модель", "Model"),
-                        &config.ai.model,
-                        provider_default_model(&config.ai.provider),
-                        focused,
-                        hov,
-                        self.field_all_selected && focused,
-                        self.caret_visible,
-                        false,
-                        None,
-                        text,
-                    );
-                    push_clipped_hit(
-                        &mut self.hit_regions,
-                        list_x,
-                        list_top,
-                        list_h,
-                        input_r,
-                        SettingsHit::AiTextField(field),
-                    );
-                }
-                SettingsTextField::AiBaseUrl => {
-                    let ph = match config.ai.provider.as_str() {
-                        "openai-compat" => "https://openrouter.ai/api/v1",
-                        "ollama" => "http://127.0.0.1:11434",
-                        "anthropic" => "https://api.anthropic.com",
-                        "gemini" => "https://generativelanguage.googleapis.com",
-                        _ => "https://api.openai.com/v1",
-                    };
-                    let input_r = draw_text_field_row(
-                        pm,
-                        ps,
-                        r,
-                        tr("Адрес API (Base URL)", "Base URL"),
-                        &config.ai.base_url,
-                        ph,
-                        focused,
-                        hov,
-                        self.field_all_selected && focused,
-                        self.caret_visible,
-                        false,
-                        None,
-                        text,
-                    );
-                    push_clipped_hit(
-                        &mut self.hit_regions,
-                        list_x,
-                        list_top,
-                        list_h,
-                        input_r,
-                        SettingsHit::AiTextField(field),
-                    );
-                }
-                SettingsTextField::AiApiKey => {
-                    let masked = if self.api_key_visible {
-                        config.ai.api_key.clone()
-                    } else {
-                        "•".repeat(config.ai.api_key.chars().count().min(48))
-                    };
-                    let ph = if env_has_key {
-                        tr("Ключ из env-переменной", "Key loaded from env")
-                    } else {
-                        "sk-…"
-                    };
-                    let vis_lbl = if self.api_key_visible {
-                        tr("Скрыть", "Hide")
-                    } else {
-                        tr("Показать", "Show")
-                    };
-                    let vis_w = text.measure(vis_lbl, 10.5 * ps, false) + 16.0 * ps;
-                    let eye_r = RectF {
-                        x: r.x + r.w - vis_w - 10.0 * ps,
-                        y: r.y + (r.h - 26.0 * ps) * 0.5,
-                        w: vis_w,
-                        h: 26.0 * ps,
-                    };
-                    let input_row = RectF {
-                        x: r.x,
-                        y: r.y,
-                        w: r.w,
-                        h: r.h,
-                    };
-                    let input_r = draw_text_field_row(
-                        pm,
-                        ps,
-                        input_row,
-                        tr("API-ключ", "API Key"),
-                        &masked,
-                        ph,
-                        focused,
-                        hov,
-                        self.field_all_selected && focused,
-                        self.caret_visible,
-                        env_has_key,
-                        Some(vis_w + 6.0 * ps),
-                        text,
-                    );
-                    let eye_hov = matches!(self.hover, Some(SettingsHit::AiToggleApiKeyVisibility));
-                    fill_rounded_rect(
-                        pm,
-                        eye_r.x,
-                        eye_r.y,
-                        eye_r.w,
-                        eye_r.h,
-                        7.0 * ps,
-                        if eye_hov {
-                            theme::surface_hover()
-                        } else {
-                            theme::card_bg()
-                        },
-                    );
-                    stroke_rounded_rect(
-                        pm,
-                        eye_r.x,
-                        eye_r.y,
-                        eye_r.w,
-                        eye_r.h,
-                        7.0 * ps,
-                        1.0 * ps,
-                        theme::border(),
-                    );
-                    text.draw_centered(
-                        pm,
-                        vis_lbl,
-                        eye_r.x + eye_r.w * 0.5,
-                        eye_r.y + eye_r.h * 0.5 + 3.6 * ps,
-                        10.5 * ps,
-                        theme::text(),
-                        false,
-                    );
-                    push_clipped_hit(
-                        &mut self.hit_regions,
-                        list_x,
-                        list_top,
-                        list_h,
-                        input_r,
-                        SettingsHit::AiTextField(field),
-                    );
-                    push_clipped_hit(
-                        &mut self.hit_regions,
-                        list_x,
-                        list_top,
-                        list_h,
-                        eye_r,
-                        SettingsHit::AiToggleApiKeyVisibility,
-                    );
-                }
-                SettingsTextField::AiCustomCli => {
-                    let input_r = draw_text_field_row(
-                        pm,
-                        ps,
-                        r,
-                        tr("CLI-команда", "CLI command"),
-                        &config.ai.custom_cli_cmd,
-                        "my-agent --json",
-                        focused,
-                        hov,
-                        self.field_all_selected && focused,
-                        self.caret_visible,
-                        false,
-                        None,
-                        text,
-                    );
-                    push_clipped_hit(
-                        &mut self.hit_regions,
-                        list_x,
-                        list_top,
-                        list_h,
-                        input_r,
-                        SettingsHit::AiTextField(field),
-                    );
-                }
-                SettingsTextField::AiWakeWords => {}
-            }
-            y += row_h + gap;
-        }
-
-        let edit_hint = tr(
-            "Кликните по полю для ввода · Ctrl+V — вставить · Enter — сохранить",
-            "Click a field to type · Ctrl+V to paste · Enter to save",
-        );
-        text.draw(
-            pm,
-            edit_hint,
-            4.0 * ps,
-            y + 12.0 * ps,
-            10.8 * ps,
-            theme::text_muted(),
-            false,
-        );
-        y += 20.0 * ps + gap;
 
         for (id, lbl, on) in [
             (
                 "computer_use_enabled",
                 tr(
-                    "Управление мышью и клавиатурой (Computer Use)",
-                    "Virtual mouse & keyboard (Computer Use)",
+                    "Управление мышью и клавиатурой (MCP strawhat)",
+                    "Virtual mouse & keyboard (MCP strawhat)",
                 ),
                 config.ai.computer_use_enabled,
             ),
@@ -1665,34 +1535,18 @@ impl SettingsState {
                 config.ai.restore_cursor,
             ),
             (
-                "hud_text_enabled",
-                tr(
-                    "Показывать ответы текстом на экране (HUD)",
-                    "Show AI responses as on-screen HUD text",
-                ),
-                config.ai.hud_text_enabled,
-            ),
-            (
-                "allow_shell_tool",
-                tr(
-                    "Разрешить ИИ выполнять shell-команды",
-                    "Allow AI shell command execution",
-                ),
-                config.ai.allow_shell_tool,
-            ),
-            (
                 "voice_enabled",
                 tr(
-                    "Голосовой режим (микрофон + GigaAM v4)",
-                    "Voice listening (mic + GigaAM v4)",
+                    "Голосовой режим (GigaAM v4 + GigaAM-VAD)",
+                    "Voice listening (GigaAM v4 + GigaAM-VAD)",
                 ),
                 config.ai.voice_enabled,
             ),
             (
                 "wake_word_enabled",
                 tr(
-                    "Активация по ключевому слову (Wake Word)",
-                    "Wake word activation",
+                    "Активация по ключевому слову (openWakeWord)",
+                    "Wake word activation (openWakeWord)",
                 ),
                 config.ai.wake_word_enabled,
             ),
@@ -1709,29 +1563,30 @@ impl SettingsState {
             push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, r, hit);
             y += row_h + gap;
         }
-
+        let wake_joined = config.ai.wake_words.join(", ");
+        let wake_val = if self.wake_field_focused {
+            self.wake_words_draft.as_str()
+        } else {
+            wake_joined.as_str()
+        };
         let r_wake = RectF {
             x: 0.0,
             y,
             w: eff_w,
             h: row_h,
         };
-        let wake_focused = self.focused_field == Some(SettingsTextField::AiWakeWords);
-        let wake_hov =
-            self.hover.as_ref() == Some(&SettingsHit::AiTextField(SettingsTextField::AiWakeWords));
+        let wake_hov = matches!(self.hover, Some(SettingsHit::AiWakeWordsField));
         let wake_in = draw_text_field_row(
             pm,
             ps,
             r_wake,
-            tr("Ключевые слова", "Wake words"),
-            &wake_joined,
-            "strawhat, ассистент",
-            wake_focused,
+            tr("Wake words", "Wake words"),
+            wake_val,
+            "hey_jarvis, alexa, hey_mycroft, /path/model.onnx",
+            self.wake_field_focused,
             wake_hov,
-            self.field_all_selected && wake_focused,
+            self.wake_field_all_selected && self.wake_field_focused,
             self.caret_visible,
-            false,
-            None,
             text,
         );
         push_clipped_hit(
@@ -1740,29 +1595,28 @@ impl SettingsState {
             list_top,
             list_h,
             wake_in,
-            SettingsHit::AiTextField(SettingsTextField::AiWakeWords),
+            SettingsHit::AiWakeWordsField,
         );
         y += row_h + 12.0 * ps;
 
-        // 3 equal quick actions
+        // Row 1: Open AI / Open OpenCode TUI / Reset conversation
         let btn_h = 36.0 * ps;
         let bgap = 8.0 * ps;
         let bw3 = (eff_w - bgap * 2.0) / 3.0;
-        let giga_lbl = if crate::ai::voice::is_gigaam_installed() {
-            tr("GigaAM v4 готов", "GigaAM v4 Ready")
-        } else {
-            tr("Установить GigaAM v4", "Install GigaAM v4")
-        };
         for (i, (lbl, hit, accent)) in [
             (
-                tr("Открыть строку ИИ", "Open AI Prompt"),
+                tr("Открыть строку ИИ", "Open AI Bar"),
                 SettingsHit::AiOpenPrompt,
                 true,
             ),
-            (giga_lbl, SettingsHit::AiInstallGigaAm, false),
             (
-                tr("Очистить экран", "Clear Screen"),
-                SettingsHit::AiClearScreen,
+                tr("Открыть OpenCode", "Open OpenCode"),
+                SettingsHit::AiOpenOpenCode,
+                false,
+            ),
+            (
+                tr("Новый диалог", "New conversation"),
+                SettingsHit::AiResetChat,
                 false,
             ),
         ]
@@ -1779,12 +1633,42 @@ impl SettingsState {
             draw_action_button(pm, ps, br, lbl, accent, false, hov, text);
             push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, br, hit);
         }
+        y += btn_h + 8.0 * ps;
 
-        open_anchor
+        // Row 2: Voice stack + Clear overlay
+        let bw2 = (eff_w - bgap) / 2.0;
+        let giga_lbl = if crate::ai::voice::is_gigaam_installed()
+            && crate::ai::voice::is_gigaam_vad_installed()
+        {
+            tr("GigaAM v4 + VAD готовы", "GigaAM v4 + VAD Ready")
+        } else {
+            tr("Установить GigaAM v4 + VAD", "Install GigaAM v4 + VAD")
+        };
+        for (i, (lbl, hit)) in [
+            (giga_lbl, SettingsHit::AiInstallGigaAm),
+            (
+                tr("Очистить экран", "Clear Screen"),
+                SettingsHit::AiClearScreen,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let br = RectF {
+                x: i as f32 * (bw2 + bgap),
+                y,
+                w: bw2,
+                h: 34.0 * ps,
+            };
+            let hov = self.hover.as_ref() == Some(&hit);
+            draw_action_button(pm, ps, br, lbl, false, false, hov, text);
+            push_clipped_hit(&mut self.hit_regions, list_x, list_top, list_h, br, hit);
+        }
+        dropdown_anchor
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_dropdown_popup(
+    fn render_model_dropdown_popup(
         &mut self,
         pixmap: &mut Pixmap,
         ps: f32,
@@ -1794,20 +1678,33 @@ impl SettingsState {
         text: &mut TextRenderer,
         config: &Config,
     ) {
-        let items: Vec<(String, String, bool)> = AI_PROVIDERS
-            .iter()
-            .map(|&(id, ru, en, _)| {
-                (
-                    id.to_string(),
-                    tr(ru, en).to_string(),
-                    config.ai.provider == id,
-                )
-            })
-            .collect();
-        let item_h = 31.0 * ps;
+        let active_valid = crate::ai::opencode::valid_opencode_model_arg(&config.ai.model);
+        let mut items: Vec<(String, String, bool)> = vec![(
+            String::new(),
+            tr("По умолчанию (OpenCode)", "Default (OpenCode)").to_string(),
+            active_valid.is_none(),
+        )];
+        for m in &self.opencode_models {
+            items.push((m.clone(), m.clone(), active_valid == Some(m.as_str())));
+        }
+        if let Some(cur) = active_valid {
+            if !self.opencode_models.iter().any(|m| m == cur) {
+                items.push((cur.to_string(), cur.to_string(), true));
+            }
+        }
+
+        let item_h = 30.0 * ps;
         let pad = 5.0 * ps;
-        let popup_h = items.len() as f32 * item_h + pad * 2.0;
-        let popup_w = anchor.w.max(290.0 * ps);
+        let notice_h = if self.opencode_models.is_empty()
+            && (self.opencode_models_loading || self.opencode_models_err.is_some())
+        {
+            26.0 * ps
+        } else {
+            0.0
+        };
+        let total_content_h = items.len() as f32 * item_h + notice_h;
+        let popup_h = (total_content_h + pad * 2.0).min(240.0 * ps);
+        let popup_w = anchor.w.max(300.0 * ps);
         let popup_x = (anchor.x + anchor.w - popup_w).max(16.0);
         let below_space = (panel_y + panel_h - 14.0 * ps) - (anchor.y + anchor.h + 4.0 * ps);
         let popup_y = if below_space >= popup_h || anchor.y - panel_y < popup_h {
@@ -1815,6 +1712,12 @@ impl SettingsState {
         } else {
             anchor.y - popup_h - 4.0 * ps
         };
+        self.model_dropdown_rect = Some(RectF {
+            x: popup_x,
+            y: popup_y,
+            w: popup_w,
+            h: popup_h,
+        });
 
         draw_shadow_rounded_rect(pixmap, popup_x, popup_y, popup_w, popup_h, 11.0 * ps, 4);
         fill_rounded_rect(
@@ -1837,54 +1740,141 @@ impl SettingsState {
             theme::border(),
         );
 
-        for (i, (id, lbl, active)) in items.into_iter().enumerate() {
-            let ir = RectF {
-                x: popup_x + pad,
-                y: popup_y + pad + i as f32 * item_h,
-                w: popup_w - pad * 2.0,
-                h: item_h,
-            };
-            let hit = SettingsHit::AiSelectProvider(id);
-            let hov = self.hover.as_ref() == Some(&hit);
-            if hov || active {
-                fill_rounded_rect(
-                    pixmap,
-                    ir.x,
-                    ir.y,
-                    ir.w,
-                    ir.h,
-                    7.0 * ps,
-                    if hov {
-                        theme::accent_soft()
-                    } else {
-                        theme::surface()
-                    },
-                );
+        let view_h = (popup_h - pad * 2.0).max(item_h);
+        self.model_dropdown_max_scroll_y = (total_content_h - view_h).max(0.0);
+        self.model_dropdown_scroll_y = self
+            .model_dropdown_scroll_y
+            .clamp(0.0, self.model_dropdown_max_scroll_y);
+        let has_sb = self.model_dropdown_max_scroll_y > 1.0;
+        let inner_w = (popup_w - pad * 2.0 - if has_sb { 8.0 * ps } else { 0.0 }).max(40.0);
+
+        if let Some(mut ppm) = Pixmap::new(
+            (popup_w - pad * 2.0).ceil().max(1.0) as u32,
+            view_h.ceil().max(1.0) as u32,
+        ) {
+            let mut iy = -self.model_dropdown_scroll_y;
+            for (id, lbl, active) in items {
+                let ir = RectF {
+                    x: 0.0,
+                    y: iy,
+                    w: inner_w,
+                    h: item_h,
+                };
+                if iy + item_h >= 0.0 && iy <= view_h {
+                    let hit = SettingsHit::AiSelectModel(id);
+                    let hov = self.hover.as_ref() == Some(&hit);
+                    if hov || active {
+                        fill_rounded_rect(
+                            &mut ppm,
+                            ir.x,
+                            ir.y,
+                            ir.w,
+                            ir.h,
+                            7.0 * ps,
+                            if hov {
+                                theme::accent_soft()
+                            } else {
+                                theme::surface()
+                            },
+                        );
+                    }
+                    let disp = text.ellipsize(&lbl, ir.w - 34.0 * ps, 11.6 * ps, active);
+                    text.draw(
+                        &mut ppm,
+                        &disp,
+                        ir.x + 12.0 * ps,
+                        ir.y + ir.h * 0.5 + 3.9 * ps,
+                        11.6 * ps,
+                        if active {
+                            theme::accent()
+                        } else {
+                            theme::text()
+                        },
+                        active,
+                    );
+                    if active {
+                        draw_check(
+                            &mut ppm,
+                            ir.x + ir.w - 16.0 * ps,
+                            ir.y + ir.h * 0.5,
+                            4.5 * ps,
+                            theme::accent(),
+                        );
+                    }
+                    push_clipped_hit(
+                        &mut self.hit_regions,
+                        popup_x + pad,
+                        popup_y + pad,
+                        view_h,
+                        ir,
+                        hit,
+                    );
+                }
+                iy += item_h;
             }
-            let disp = text.ellipsize(&lbl, ir.w - 34.0 * ps, 12.0 * ps, active);
-            text.draw(
-                pixmap,
-                &disp,
-                ir.x + 12.0 * ps,
-                ir.y + ir.h * 0.5 + 4.1 * ps,
-                12.0 * ps,
-                if active {
-                    theme::accent()
+            if notice_h > 0.0 && iy + notice_h >= 0.0 && iy <= view_h {
+                let msg = if self.opencode_models_loading {
+                    tr(
+                        "Загрузка моделей из OpenCode…",
+                        "Fetching models from OpenCode…",
+                    )
+                    .to_string()
                 } else {
-                    theme::text()
-                },
-                active,
-            );
-            if active {
-                draw_check(
-                    pixmap,
-                    ir.x + ir.w - 16.0 * ps,
-                    ir.y + ir.h * 0.5,
-                    4.5 * ps,
-                    theme::accent(),
+                    self.opencode_models_err.clone().unwrap_or_default()
+                };
+                let is_err = !self.opencode_models_loading && self.opencode_models_err.is_some();
+                let mdisp = text.ellipsize(&msg, inner_w - 20.0 * ps, 10.6 * ps, false);
+                text.draw(
+                    &mut ppm,
+                    &mdisp,
+                    12.0 * ps,
+                    iy + notice_h * 0.5 + 3.5 * ps,
+                    10.6 * ps,
+                    if is_err {
+                        theme::danger()
+                    } else {
+                        theme::text_muted()
+                    },
+                    false,
                 );
             }
-            self.hit_regions.push((ir, hit));
+            pixmap.draw_pixmap(
+                (popup_x + pad).round() as i32,
+                (popup_y + pad).round() as i32,
+                ppm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+
+        if has_sb {
+            let track_w = 4.0 * ps;
+            let track_x = popup_x + popup_w - pad - track_w;
+            let thumb_h =
+                ((view_h / total_content_h.max(1.0)) * view_h).clamp(22.0 * ps, view_h * 0.8);
+            let thumb_y = popup_y
+                + pad
+                + (self.model_dropdown_scroll_y / self.model_dropdown_max_scroll_y)
+                    * (view_h - thumb_h);
+            fill_rounded_rect(
+                pixmap,
+                track_x,
+                popup_y + pad,
+                track_w,
+                view_h,
+                track_w * 0.5,
+                Color::from_rgba8(255, 255, 255, 18),
+            );
+            fill_rounded_rect(
+                pixmap,
+                track_x,
+                thumb_y,
+                track_w,
+                thumb_h,
+                track_w * 0.5,
+                theme::text_muted(),
+            );
         }
     }
 }
@@ -2139,13 +2129,13 @@ fn draw_dropdown_row(
             theme::border()
         },
     );
-    let vdisp = text.ellipsize(selected_text, trig.w - 34.0 * ps, 12.0 * ps, false);
+    let vdisp = text.ellipsize(selected_text, trig.w - 34.0 * ps, 11.8 * ps, false);
     text.draw(
         pm,
         &vdisp,
         trig.x + 12.0 * ps,
-        trig.y + trig.h * 0.5 + 4.1 * ps,
-        12.0 * ps,
+        trig.y + trig.h * 0.5 + 4.0 * ps,
+        11.8 * ps,
         theme::text(),
         false,
     );
@@ -2162,168 +2152,6 @@ fn draw_dropdown_row(
         },
     );
     trig
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_text_field_row(
-    pm: &mut Pixmap,
-    ps: f32,
-    r: RectF,
-    label: &str,
-    value: &str,
-    placeholder: &str,
-    focused: bool,
-    hovered: bool,
-    all_selected: bool,
-    caret_visible: bool,
-    env_badge: bool,
-    right_reserve: Option<f32>,
-    text: &mut TextRenderer,
-) -> RectF {
-    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
-    stroke_rounded_rect(
-        pm,
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        11.0 * ps,
-        1.0 * ps,
-        theme::border_subtle(),
-    );
-    let res = right_reserve.unwrap_or(0.0);
-    let box_w = ((r.w * 0.56).clamp(220.0 * ps, 390.0 * ps) - res).max(120.0 * ps);
-    let box_h = 30.0 * ps;
-    let bx = r.x + r.w - res - box_w - 8.0 * ps;
-    let by = r.y + (r.h - box_h) * 0.5;
-    let box_r = RectF {
-        x: bx,
-        y: by,
-        w: box_w,
-        h: box_h,
-    };
-
-    let ldisp = text.ellipsize(label, (bx - r.x - 22.0 * ps).max(60.0), 13.0 * ps, false);
-    text.draw(
-        pm,
-        &ldisp,
-        r.x + 14.0 * ps,
-        r.y + r.h * 0.5 + 4.6 * ps,
-        13.0 * ps,
-        theme::text(),
-        false,
-    );
-
-    fill_rounded_rect(pm, bx, by, box_w, box_h, 8.0 * ps, theme::card_bg());
-    stroke_rounded_rect(
-        pm,
-        bx,
-        by,
-        box_w,
-        box_h,
-        8.0 * ps,
-        if focused { 1.5 * ps } else { 1.0 * ps },
-        if focused {
-            theme::accent()
-        } else if hovered {
-            theme::text_muted()
-        } else {
-            theme::border()
-        },
-    );
-
-    let inner_pad = 10.0 * ps;
-    let badge_w = if env_badge { 36.0 * ps } else { 0.0 };
-    let text_max = (box_w - inner_pad * 2.0 - badge_w - 4.0 * ps).max(40.0);
-    let showing_val = !value.is_empty();
-    let raw = if showing_val { value } else { placeholder };
-    let disp = tail_fit(text, raw, text_max, 11.8 * ps, focused && showing_val);
-    let tw = text.measure(&disp, 11.8 * ps, false);
-    if all_selected && showing_val {
-        fill_rounded_rect(
-            pm,
-            bx + inner_pad - 2.0 * ps,
-            by + 6.0 * ps,
-            (tw + 4.0 * ps).min(text_max + 4.0 * ps),
-            box_h - 12.0 * ps,
-            4.0 * ps,
-            theme::accent_alpha(90),
-        );
-    }
-    text.draw(
-        pm,
-        &disp,
-        bx + inner_pad,
-        by + box_h * 0.5 + 4.0 * ps,
-        11.8 * ps,
-        if showing_val {
-            theme::text()
-        } else {
-            theme::text_muted()
-        },
-        false,
-    );
-    if focused && caret_visible {
-        let cx = bx + inner_pad + if showing_val { tw } else { 0.0 } + 1.0 * ps;
-        fill_rect(
-            pm,
-            cx,
-            by + 7.0 * ps,
-            1.6 * ps,
-            box_h - 14.0 * ps,
-            theme::accent(),
-        );
-    }
-    if env_badge {
-        let ex = bx + box_w - 38.0 * ps;
-        let ey = by + 6.0 * ps;
-        fill_rounded_rect(
-            pm,
-            ex,
-            ey,
-            32.0 * ps,
-            18.0 * ps,
-            9.0 * ps,
-            Color::from_rgba8(64, 212, 134, 42),
-        );
-        text.draw_centered(
-            pm,
-            "env",
-            ex + 16.0 * ps,
-            ey + 12.5 * ps,
-            9.5 * ps,
-            Color::from_rgba8(64, 212, 134, 255),
-            true,
-        );
-    }
-    box_r
-}
-
-fn tail_fit(text: &mut TextRenderer, s: &str, max_w: f32, size: f32, prefer_tail: bool) -> String {
-    if !prefer_tail || text.measure(s, size, false) <= max_w {
-        return text.ellipsize(s, max_w, size, false);
-    }
-    let chars: Vec<char> = s.chars().collect();
-    for start in 0..chars.len() {
-        let cand: String = std::iter::once('…')
-            .chain(chars[start..].iter().copied())
-            .collect();
-        if text.measure(&cand, size, false) <= max_w {
-            return cand;
-        }
-    }
-    "…".to_string()
-}
-
-fn draw_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
-    let mut pb = PathBuilder::new();
-    pb.push_circle(cx, cy, r);
-    if let Some(p) = pb.finish() {
-        let mut paint = Paint::default();
-        paint.set_color(color);
-        paint.anti_alias = true;
-        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-    }
 }
 
 fn draw_chevron(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, up: bool, color: Color) {
@@ -2365,17 +2193,154 @@ fn draw_check(pm: &mut Pixmap, cx: f32, cy: f32, size: f32, color: Color) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_text_field_row(
+    pm: &mut Pixmap,
+    ps: f32,
+    r: RectF,
+    label: &str,
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    hovered: bool,
+    all_selected: bool,
+    caret_visible: bool,
+    text: &mut TextRenderer,
+) -> RectF {
+    fill_rounded_rect(pm, r.x, r.y, r.w, r.h, 11.0 * ps, theme::surface());
+    stroke_rounded_rect(
+        pm,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        11.0 * ps,
+        1.0 * ps,
+        theme::border_subtle(),
+    );
+    let box_w = (r.w * 0.56).clamp(220.0 * ps, 390.0 * ps);
+    let box_h = 30.0 * ps;
+    let bx = r.x + r.w - box_w - 8.0 * ps;
+    let by = r.y + (r.h - box_h) * 0.5;
+    let box_r = RectF {
+        x: bx,
+        y: by,
+        w: box_w,
+        h: box_h,
+    };
+
+    let ldisp = text.ellipsize(label, (bx - r.x - 22.0 * ps).max(60.0), 13.0 * ps, false);
+    text.draw(
+        pm,
+        &ldisp,
+        r.x + 14.0 * ps,
+        r.y + r.h * 0.5 + 4.6 * ps,
+        13.0 * ps,
+        theme::text(),
+        false,
+    );
+
+    fill_rounded_rect(pm, bx, by, box_w, box_h, 8.0 * ps, theme::card_bg());
+    stroke_rounded_rect(
+        pm,
+        bx,
+        by,
+        box_w,
+        box_h,
+        8.0 * ps,
+        if focused { 1.5 * ps } else { 1.0 * ps },
+        if focused {
+            theme::accent()
+        } else if hovered {
+            theme::text_muted()
+        } else {
+            theme::border()
+        },
+    );
+
+    let inner_pad = 10.0 * ps;
+    let text_max = (box_w - inner_pad * 2.0 - 4.0 * ps).max(40.0);
+    let showing_val = !value.is_empty();
+    let raw = if showing_val { value } else { placeholder };
+    let disp = tail_fit(text, raw, text_max, 11.8 * ps, focused && showing_val);
+    let tw = text.measure(&disp, 11.8 * ps, false);
+    if all_selected && showing_val {
+        fill_rounded_rect(
+            pm,
+            bx + inner_pad - 2.0 * ps,
+            by + 6.0 * ps,
+            (tw + 4.0 * ps).min(text_max + 4.0 * ps),
+            box_h - 12.0 * ps,
+            4.0 * ps,
+            theme::accent_alpha(90),
+        );
+    }
+    text.draw(
+        pm,
+        &disp,
+        bx + inner_pad,
+        by + box_h * 0.5 + 4.0 * ps,
+        11.8 * ps,
+        if showing_val {
+            theme::text()
+        } else {
+            theme::text_muted()
+        },
+        false,
+    );
+    if focused && caret_visible {
+        let cx = bx + inner_pad + if showing_val { tw } else { 0.0 } + 1.0 * ps;
+        fill_rect(
+            pm,
+            cx,
+            by + 7.0 * ps,
+            1.6 * ps,
+            box_h - 14.0 * ps,
+            theme::accent(),
+        );
+    }
+    box_r
+}
+
+fn tail_fit(text: &mut TextRenderer, s: &str, max_w: f32, size: f32, prefer_tail: bool) -> String {
+    if !prefer_tail || text.measure(s, size, false) <= max_w {
+        return text.ellipsize(s, max_w, size, false);
+    }
+    let chars: Vec<char> = s.chars().collect();
+    for start in 0..chars.len() {
+        let cand: String = std::iter::once('…')
+            .chain(chars[start..].iter().copied())
+            .collect();
+        if text.measure(&cand, size, false) <= max_w {
+            return cand;
+        }
+    }
+    "…".to_string()
+}
+
+fn draw_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.push_circle(cx, cy, r);
+    if let Some(p) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn settings_renders_all_tabs_dropdowns_and_ai_fields() {
+    fn settings_renders_all_tabs_with_opencode_backend() {
         let mut st = SettingsState::new();
         st.anim_progress = 1.0;
+        st.opencode_checked = true;
+        st.opencode_version = Some("v2.6.7".to_string());
         let mut cfg = Config::default();
-        cfg.ai.provider = "openai-compat".to_string();
-        cfg.ai.base_url = "https://openrouter.ai/api/v1".to_string();
+        cfg.ai.model = "opencode/deepseek-v4.1-flash-free".to_string();
         let mut pm = Pixmap::new(1280, 800).unwrap();
         let mut text = TextRenderer::new();
 
@@ -2423,33 +2388,39 @@ mod tests {
             .iter()
             .any(|(_, h)| matches!(h, SettingsHit::WpeToggleSteamSync)));
 
-        // AI tab + editable fields + floating dropdown
+        // AI tab (OpenCode backend + model droplist)
+        st.opencode_models = vec![
+            "opencode/big-pickle".to_string(),
+            "opencode/deepseek-v4.1-flash-free".to_string(),
+        ];
         st.set_tab(SettingsTab::Assistant);
-        st.open_dropdown = Some(SettingsDropdown::AiProvider);
         st.render(&mut pm, 1.0, &mut text, &cfg);
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiProviderDropdown)));
-        assert!(st.hit_regions.iter().any(|(_, h)| matches!(
-            h,
-            SettingsHit::AiSelectProvider(id) if id == "openai-compat"
-        )));
+            .any(|(_, h)| matches!(h, SettingsHit::AiModelDropdown)));
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiTextField(SettingsTextField::AiBaseUrl))));
+            .any(|(_, h)| matches!(h, SettingsHit::AiWakeWordsField)));
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiTextField(SettingsTextField::AiModel))));
+            .any(|(_, h)| matches!(h, SettingsHit::AiOpenOpenCode)));
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiTextField(SettingsTextField::AiApiKey))));
+            .any(|(_, h)| matches!(h, SettingsHit::AiResetChat)));
+
+        st.model_dropdown_open = true;
+        st.render(&mut pm, 1.0, &mut text, &cfg);
+        assert!(st.model_dropdown_rect.is_some());
+        assert!(st.hit_regions.iter().any(
+            |(_, h)| matches!(h, SettingsHit::AiSelectModel(m) if m == "opencode/big-pickle")
+        ));
         assert!(st
             .hit_regions
             .iter()
-            .any(|(_, h)| matches!(h, SettingsHit::AiToggleApiKeyVisibility)));
+            .any(|(_, h)| matches!(h, SettingsHit::AiSelectModel(m) if m.is_empty())));
     }
 }

@@ -84,11 +84,17 @@ pub enum IpcCommand {
     },
     AiStop,
     AiClear,
+    AiReset,
     AiListen {
         mode: String,
     },
     AiAnnotate {
         json: String,
+    },
+    AiTool {
+        name: String,
+        #[serde(default)]
+        args: Value,
     },
     AiStatus,
     Status,

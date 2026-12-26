@@ -1,9 +1,4 @@
-pub mod generic;
 pub mod hyprland;
-pub mod niri;
-pub mod sway;
-
-use std::env;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -104,9 +99,6 @@ pub trait CompositorBackend {
     fn bring_window_to_top(&self, id: &str) -> Result<(), String> {
         self.focus_window(id)
     }
-    fn clear_window_fullscreen(&self, _id: &str) -> Result<(), String> {
-        Ok(())
-    }
     fn restore_minimized_window(&self, id: &str, target_workspace: &str) -> Result<(), String> {
         self.move_window_to_workspace(id, target_workspace, true)?;
         self.focus_window(id)?;
@@ -120,24 +112,8 @@ pub trait CompositorBackend {
 }
 
 pub fn detect_backend() -> Box<dyn CompositorBackend> {
-    if let Some(hypr) = hyprland::HyprlandBackend::detect() {
-        return Box::new(hypr);
-    }
-    if let Some(sway) = sway::SwayBackend::detect() {
-        return Box::new(sway);
-    }
-    if let Some(niri) = niri::NiriBackend::detect() {
-        return Box::new(niri);
-    }
-    Box::new(generic::GenericWaylandBackend::detect())
-}
-
-pub fn is_desktop_env(needle: &str) -> bool {
-    let cur = env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_lowercase();
-    let sess = env::var("DESKTOP_SESSION")
-        .unwrap_or_default()
-        .to_lowercase();
-    cur.contains(needle) || sess.contains(needle)
+    Box::new(
+        hyprland::HyprlandBackend::detect()
+            .unwrap_or_else(hyprland::HyprlandBackend::fallback_unconnected),
+    )
 }

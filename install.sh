@@ -503,7 +503,7 @@ hov_anchor = """        // check if hovering here
 hov_repl = """        // check if hovering here
         const auto  BARBUF   = Vector2D{assignedBoxGlobal().w, sc<double>(HEIGHT)};
         const float bx0      = BUTTONSRIGHT ? (BARBUF.x - noScaleOffset - button.size) : noScaleOffset;
-        bool        hovering = VECINRECT(COORDS, bx0 - 2.0, 0.0, bx0 + button.size + 2.0, BARBUF.y);"""
+        bool        hovering = inputIsValid() && VECINRECT(COORDS, bx0 - 2.0, 0.0, bx0 + button.size + 2.0, BARBUF.y);"""
 
 icon_anchor = """            button.iconTex =
                 g_pHyprRenderer->renderText(button.icon, fgcol, std::round(button.size * 0.62 * scale), false, g_pGlobalState->config.barTextFont->value(), scaledButtonSize);"""
@@ -600,7 +600,7 @@ input_valid_repl = """bool CHyprBar::inputIsValid() {
         return false;
 
     auto selfWin = m_pWindow.lock();
-    if (!selfWin || Fullscreen::controller()->isFullscreen(selfWin))
+    if (!selfWin || selfWin->isHidden() || selfWin->isBlockedByFullscreen() || Fullscreen::controller()->isFullscreen(selfWin))
         return false;
 
     if (g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(m_pWindow->wlSurface()->resource()))
@@ -620,7 +620,12 @@ input_valid_repl = """bool CHyprBar::inputIsValid() {
     auto                    window     = focusState->window();
 
     const bool cursorOnBar = VECINRECT(cursorRelativeToBar(), 0, 0, assignedBoxGlobal().w, g_pGlobalState->config.barHeight->value());
-    const bool overFullscreen = selfWin->isFloating() && WINDOWATCURSOR && Fullscreen::controller()->isFullscreen(WINDOWATCURSOR) && (selfWin == window || cursorOnBar);
+    const bool overFullscreen = selfWin->isFloating()
+        && selfWin->m_workspace == PMONITOR->m_activeWorkspace
+        && selfWin->shouldRenderOverFullscreen()
+        && WINDOWATCURSOR
+        && Fullscreen::controller()->isFullscreen(WINDOWATCURSOR)
+        && cursorOnBar;
 
     // Allow clicking buttons on a floating window sitting over a fullscreen window (e.g. Citrix).
     if (!overFullscreen && WINDOWATCURSOR != m_pWindow && (m_pWindow != window || WINDOWATCURSOR))
@@ -629,9 +634,11 @@ input_valid_repl = """bool CHyprBar::inputIsValid() {
 reload_anchor = "void CHyprBar::onConfigReloaded() {"
 reload_repl = """void CHyprBar::onConfigReloaded() {
     if (!g_pGlobalState->config.enabled->value()) {
-        m_bCancelledDown = false;
-        m_bDraggingThis  = false;
-        m_bDragPending   = false;
+        m_bCancelledDown    = false;
+        m_bDraggingThis     = false;
+        m_bDragPending      = false;
+        m_iButtonHoverState = 0;
+        m_bButtonHovered    = false;
     }"""
 
 patched_input = False
@@ -645,6 +652,118 @@ else:
 
 if not patched_deco or not patched_input:
     sys.exit(1)
+
+# --- 1d. barDeco.cpp: reactive button hover highlight (per-button bitmask + color/size feedback) ---
+move_hover_anchor = """    if (g_pGlobalState->config.iconOnHover->value())
+        damageOnButtonHover();"""
+move_hover_repl = """    damageOnButtonHover();"""
+
+dmg_hover_anchor = """void CHyprBar::damageOnButtonHover() {
+    const auto BARPADDING       = g_pGlobalState->config.barPadding->value();
+    const auto BARBUTTONPADDING = g_pGlobalState->config.barButtonPadding->value();
+    const auto HEIGHT           = g_pGlobalState->config.barHeight->value();
+    const auto ALIGNBUTTONS     = g_pGlobalState->config.barButtonsAlignment->value();
+    const bool BUTTONSRIGHT     = ALIGNBUTTONS != "left";
+
+    float      offset = BARPADDING;
+
+    const auto COORDS = cursorRelativeToBar();
+
+    for (auto& b : g_pGlobalState->buttons) {
+        const auto BARBUF     = Vector2D{assignedBoxGlobal().w, sc<double>(HEIGHT)};
+        Vector2D   currentPos = Vector2D{(BUTTONSRIGHT ? BARBUF.x - BARBUTTONPADDING - b.size - offset : offset), (BARBUF.y - b.size) / 2.0}.floor();
+
+        bool       hover = VECINRECT(COORDS, currentPos.x, currentPos.y, currentPos.x + b.size + BARBUTTONPADDING, currentPos.y + b.size);
+
+        if (hover != m_bButtonHovered) {
+            m_bButtonHovered = hover;
+            damageEntire();
+        }
+
+        offset += BARBUTTONPADDING + b.size;
+    }
+}"""
+dmg_hover_repl = """void CHyprBar::damageOnButtonHover() {
+    const auto BARPADDING       = g_pGlobalState->config.barPadding->value();
+    const auto BARBUTTONPADDING = g_pGlobalState->config.barButtonPadding->value();
+    const auto HEIGHT           = g_pGlobalState->config.barHeight->value();
+    const auto ALIGNBUTTONS     = g_pGlobalState->config.barButtonsAlignment->value();
+    const bool BUTTONSRIGHT     = ALIGNBUTTONS != "left";
+
+    uint32_t   newMask = 0;
+    if (inputIsValid()) {
+        const auto BARBUF = Vector2D{assignedBoxGlobal().w, sc<double>(HEIGHT)};
+        const auto COORDS = cursorRelativeToBar();
+        float      offset = BARPADDING;
+        for (size_t i = 0; i < g_pGlobalState->buttons.size() && i < 32; ++i) {
+            const auto& b   = g_pGlobalState->buttons[i];
+            const float bx0 = BUTTONSRIGHT ? (BARBUF.x - offset - b.size) : offset;
+            if (VECINRECT(COORDS, bx0 - 2.0, 0.0, bx0 + b.size + 2.0, BARBUF.y))
+                newMask |= (1u << i);
+            offset += BARBUTTONPADDING + b.size;
+        }
+    }
+
+    const bool anyHover = (newMask != 0);
+    if (newMask != m_iButtonHoverState || anyHover != m_bButtonHovered) {
+        m_iButtonHoverState = newMask;
+        m_bButtonHovered    = anyHover;
+        damageEntire();
+    }
+}"""
+
+btn_render_re = re.compile(
+    r'color\.a \*= a;\s*'
+    r'CBox buttonBox = \{barBox->x \+ \(BUTTONSRIGHT \? barBox->w - offset - scaledButtonSize : offset\), barBox->y \+ \(barBox->h - scaledButtonSize\) / 2\.0, scaledButtonSize,\s*'
+    r'scaledButtonSize\};\s*'
+    r'buttonBox\.round\(\);\s*'
+    r'(g_pHyprOpenGL|gl\(\))->renderRect\(ctx, buttonBox, color, \{\.round = sc<int>\(std::round\(scaledButtonSize / 2\.0\)\), \.roundingPower = 2\.F\}\);'
+)
+
+def btn_render_repl(match):
+    gl_obj = match.group(1)
+    return f"""const bool isHovered = ((m_iButtonHoverState & (1u << i)) != 0);
+        if (isHovered) {{
+            const bool isClose = (button.icon == "×" || button.icon == "x" || button.icon == "X");
+            if (isClose) {{
+                color.r = std::min(1.0, color.r * 1.15 + 0.16);
+                color.g = std::min(1.0, color.g * 0.65 + 0.06);
+                color.b = std::min(1.0, color.b * 0.65 + 0.06);
+                color.a = std::min(1.0, std::max(color.a, 0.98));
+            }} else {{
+                const double lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+                if (lum < 0.5) {{
+                    color.r = color.r + (1.0 - color.r) * 0.32;
+                    color.g = color.g + (1.0 - color.g) * 0.32;
+                    color.b = color.b + (1.0 - color.b) * 0.32;
+                }} else {{
+                    color.r *= 0.78;
+                    color.g *= 0.78;
+                    color.b *= 0.78;
+                }}
+                color.a = std::min(1.0, std::max(color.a, 0.96));
+            }}
+        }}
+
+        color.a *= a;
+
+        const float hoverGrow = isHovered ? std::max(1.0f, 1.5f * scale) : 0.0f;
+        const float drawSize  = scaledButtonSize + hoverGrow * 2.0f;
+        const float baseX     = barBox->x + (BUTTONSRIGHT ? barBox->w - offset - scaledButtonSize : offset);
+        const float baseY     = barBox->y + (barBox->h - scaledButtonSize) / 2.0;
+        CBox        buttonBox = {{baseX - hoverGrow, baseY - hoverGrow, drawSize, drawSize}};
+        buttonBox.round();
+
+        {gl_obj}->renderRect(ctx, buttonBox, color, {{.round = sc<int>(std::round(drawSize / 2.0)), .roundingPower = 2.F}});"""
+
+deco, n_btn = btn_render_re.subn(btn_render_repl, deco, count=1)
+if move_hover_anchor in deco and dmg_hover_anchor in deco and n_btn == 1:
+    deco = deco.replace(move_hover_anchor, move_hover_repl, 1).replace(dmg_hover_anchor, dmg_hover_repl, 1)
+    print("    Патч hover-подсветки кнопок заголовка hyprbars применён.")
+else:
+    print(f"    [!] Якоря hover-подсветки barDeco.cpp не совпали (move={move_hover_anchor in deco}, dmg={dmg_hover_anchor in deco}, btn={n_btn})!")
+    sys.exit(1)
+
 open(deco_path, "w", encoding="utf-8").write(deco)
 
 # --- 2. main.cpp: universal DragController live snap preview IPC + CSD auto-skip ---
@@ -800,6 +919,13 @@ static void placeChildOrDraggedFloatingWindow(PHLWINDOW w) {
     const double x = std::clamp(mouse.x - cur.w * 0.5, minX, maxX);
     const double y = std::clamp(mouse.y - 18.0, minY, maxY);
     g_layoutManager->setTargetGeom(CBox{x, y, cur.w, cur.h}, w->layoutTarget());
+    if (btnHeld && hasSibling && !w->backend().isX11() && cur.w >= 80 && cur.h >= 40) {
+        const auto& dc = g_layoutManager->dragController();
+        if (!dc || dc->mode() == MBIND_INVALID) {
+            Desktop::focusState()->fullWindowFocus(w, Desktop::FOCUS_REASON_CLICK);
+            g_layoutManager->beginDragTarget(w->layoutTarget(), MBIND_MOVE, std::nullopt, false);
+        }
+    }
 }
 
 static bool g_strawhatDragActive = false;

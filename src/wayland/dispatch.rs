@@ -54,12 +54,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppState {
                 "ext_foreign_toplevel_list_v1" => {
                     state.ext_toplevel_list = Some(registry.bind(name, version.min(1), qh, ()));
                 }
-                "zwlr_foreign_toplevel_manager_v1" => {
-                    state.wlr_toplevel_mgr = Some(registry.bind(name, version.min(3), qh, ()));
-                }
-                "ext_workspace_manager_v1" => {
-                    state.ext_workspace_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
                 "ext_image_copy_capture_manager_v1" => {
                     state.ext_copy_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                 }
@@ -310,14 +304,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         state.needs_redraw = true;
                     }
                 }
-                if state.pointer_surface == PointerSurface::Dock {
-                    state.dock_hovered = false;
-                    if state.dock_state.set_hover(None) {
-                        state.render_dock(qh);
+                if state.ai_prompt_drag.is_none() {
+                    if state.pointer_surface == PointerSurface::Dock {
+                        state.dock_hovered = false;
+                        if state.dock_state.set_hover(None) {
+                            state.render_dock(qh);
+                        }
+                        state.dock_schedule_hide();
                     }
-                    state.dock_schedule_hide();
+                    state.pointer_surface = PointerSurface::None;
                 }
-                state.pointer_surface = PointerSurface::None;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -326,7 +322,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
             } => {
                 state.pointer_x = surface_x as f32;
                 state.pointer_y = surface_y as f32;
-                if state.pointer_surface == PointerSurface::AiPrompt {
+                if state.pointer_surface == PointerSurface::AiPrompt
+                    || state.ai_prompt_drag.is_some()
+                {
                     state.handle_ai_prompt_motion(surface_x as f32, surface_y as f32);
                     return;
                 }
@@ -464,7 +462,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                             state.needs_redraw = true;
                         }
                         let shape = match hov {
-                            Some(SettingsHit::AiTextField(_)) => {
+                            Some(SettingsHit::AiWakeWordsField) => {
                                 wp_cursor_shape_device_v1::Shape::Text
                             }
                             Some(_) => wp_cursor_shape_device_v1::Shape::Pointer,
@@ -486,7 +484,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 ..
             } => {
                 let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                if state.pointer_surface == PointerSurface::AiPrompt {
+                if state.pointer_surface == PointerSurface::AiPrompt
+                    || state.ai_prompt_drag.is_some()
+                {
                     state.handle_ai_prompt_button(button, pressed);
                     return;
                 }
@@ -501,11 +501,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 value,
                 ..
             } => {
+                if state.pointer_surface == PointerSurface::AiPrompt
+                    && axis == wl_pointer::Axis::VerticalScroll
+                {
+                    let ps_scale = state
+                        .ai_prompt_surf
+                        .as_ref()
+                        .map(|p| p.scale_num.max(1.0))
+                        .unwrap_or(1.0);
+                    state.ai.hud.reply_scroll_y = (state.ai.hud.reply_scroll_y
+                        + (value as f32) * 2.2 * ps_scale)
+                        .clamp(0.0, state.ai.hud.max_reply_scroll_y);
+                    state.ai_overlay_dirty = true;
+                    return;
+                }
                 if let ActiveMode::Settings(st) = &mut state.active_mode {
                     if axis == wl_pointer::Axis::VerticalScroll {
-                        st.open_dropdown = None;
                         let ov_scale = state.overlay.as_ref().map(|o| o.scale_num).unwrap_or(1.0);
-                        st.scroll_by((value as f32) * 2.5 * ov_scale);
+                        if st.model_dropdown_open {
+                            st.model_dropdown_scroll_y = (st.model_dropdown_scroll_y
+                                + (value as f32) * 2.5 * ov_scale)
+                                .clamp(0.0, st.model_dropdown_max_scroll_y);
+                        } else {
+                            st.scroll_by((value as f32) * 2.5 * ov_scale);
+                        }
                         state.needs_redraw = true;
                     }
                 } else if let ActiveMode::Overview(ov) = &mut state.active_mode {
@@ -614,7 +633,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                     }
                     return;
                 }
-                if state.ai.hud.prompt_open && matches!(state.active_mode, ActiveMode::None) {
+                if state.ai.hud.prompt_open && state.ai.hud.prompt_keyboard_focused {
                     if let Some(action) = state.kb.on_key(key, pressed) {
                         state.handle_ai_prompt_key(action);
                     }
@@ -624,8 +643,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
                     state.pending_actions.push(action);
                 }
             }
-            wl_keyboard::Event::Leave { .. } => {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                state.ai_prompt_kb_focused = state
+                    .ai_prompt_surf
+                    .as_ref()
+                    .map(|p| p.surface == surface)
+                    .unwrap_or(false);
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
                 state.kb.clear_held();
+                if state
+                    .ai_prompt_surf
+                    .as_ref()
+                    .map(|p| p.surface == surface)
+                    .unwrap_or(false)
+                {
+                    state.ai_prompt_kb_focused = false;
+                    state.collapse_ai_prompt_if_unfocused();
+                }
             }
             _ => {}
         }
@@ -889,121 +924,6 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
     }
 }
 
-impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
-        event: zwlr_foreign_toplevel_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = event {
-            state.wlr_toplevels.push(WlrToplevelEntry {
-                handle: toplevel,
-                title: String::new(),
-                app_id: String::new(),
-                activated: false,
-                closed: false,
-            });
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, [
-        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()),
-    ]);
-}
-
-impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
-        event: zwlr_foreign_toplevel_handle_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(entry) = state.wlr_toplevels.iter_mut().find(|e| &e.handle == proxy) else {
-            return;
-        };
-        match event {
-            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => entry.title = title,
-            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => entry.app_id = app_id,
-            zwlr_foreign_toplevel_handle_v1::Event::State { state: raw } => {
-                // zwlr_foreign_toplevel_handle_v1::State::Activated == 2u32 LE
-                entry.activated = raw
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|&c| u32::from_ne_bytes(c) == 2);
-            }
-            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
-                entry.closed = true;
-                entry.handle.destroy();
-            }
-            _ => {}
-        }
-        state.wlr_toplevels.retain(|e| !e.closed);
-        state.dock_dirty = true;
-    }
-}
-
-impl Dispatch<ext_workspace_manager_v1::ExtWorkspaceManagerV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &ext_workspace_manager_v1::ExtWorkspaceManagerV1,
-        event: ext_workspace_manager_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let ext_workspace_manager_v1::Event::Workspace { workspace } = event {
-            state.ext_workspaces.push(ExtWorkspaceEntry {
-                handle: workspace,
-                id: String::new(),
-                name: String::new(),
-                active: false,
-                removed: false,
-            });
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, ext_workspace_manager_v1::ExtWorkspaceManagerV1, [
-        ext_workspace_manager_v1::EVT_WORKSPACE_GROUP_OPCODE => (ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1, ()),
-        ext_workspace_manager_v1::EVT_WORKSPACE_OPCODE => (ext_workspace_handle_v1::ExtWorkspaceHandleV1, ()),
-    ]);
-}
-
-impl Dispatch<ext_workspace_handle_v1::ExtWorkspaceHandleV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &ext_workspace_handle_v1::ExtWorkspaceHandleV1,
-        event: ext_workspace_handle_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(entry) = state.ext_workspaces.iter_mut().find(|e| &e.handle == proxy) else {
-            return;
-        };
-        match event {
-            ext_workspace_handle_v1::Event::Id { id } => entry.id = id,
-            ext_workspace_handle_v1::Event::Name { name } => entry.name = name,
-            ext_workspace_handle_v1::Event::State {
-                state: WEnum::Value(st),
-            } => {
-                entry.active = st.contains(ext_workspace_handle_v1::State::Active);
-            }
-            ext_workspace_handle_v1::Event::Removed => {
-                entry.removed = true;
-                entry.handle.destroy();
-            }
-            _ => {}
-        }
-        state.ext_workspaces.retain(|e| !e.removed);
-    }
-}
-
 impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, u64> for AppState {
     fn event(
         state: &mut Self,
@@ -1231,7 +1151,6 @@ delegate_noop!(AppState: ignore ext_data_control_manager_v1::ExtDataControlManag
 delegate_noop!(AppState: ignore ext_data_control_offer_v1::ExtDataControlOfferV1);
 delegate_noop!(AppState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
 delegate_noop!(AppState: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);
-delegate_noop!(AppState: ignore ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1);
 delegate_noop!(AppState: ignore wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
 delegate_noop!(AppState: ignore wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
 delegate_noop!(AppState: ignore wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);

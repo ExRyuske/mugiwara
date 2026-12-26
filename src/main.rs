@@ -185,6 +185,8 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         "drag-end" => send_and_print(&IpcCommand::DragEnd),
         "wallpaper" => handle_wallpaper_cli(&args[1..]),
         "ai" => handle_ai_cli(&args[1..]),
+        "mcp" => ai::mcp::run_mcp_stdio_server(),
+        "voice-worker" => ai::voice::run_voice_worker_cli(&args[1..]),
         "voice" => handle_voice_cli(&args[1..]),
         "status" => send_and_print(&IpcCommand::Status),
         "quit" | "stop" => send_and_print(&IpcCommand::Quit),
@@ -403,6 +405,7 @@ fn handle_ai_cli(args: &[String]) -> Result<(), String> {
         }
         "stop" => send_and_print(&IpcCommand::AiStop),
         "clear" => send_and_print(&IpcCommand::AiClear),
+        "reset" => send_and_print(&IpcCommand::AiReset),
         "listen" => {
             let mode = args.get(1).map(String::as_str).unwrap_or("toggle").to_string();
             send_and_print(&IpcCommand::AiListen { mode })
@@ -415,8 +418,16 @@ fn handle_ai_cli(args: &[String]) -> Result<(), String> {
             send_and_print(&IpcCommand::AiAnnotate { json })
         }
         "status" => send_and_print(&IpcCommand::AiStatus),
+        "models" => {
+            let cfg = Config::load();
+            let models = ai::opencode::list_opencode_models(&cfg.ai)?;
+            for m in models {
+                println!("{m}");
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "usage: strawhat ai <toggle|ask <prompt>|stop|clear|listen [on|off|toggle]|annotate <json>|status> (got '{other}')"
+            "usage: strawhat ai <toggle|ask <prompt>|stop|clear|reset|models|listen [on|off|toggle]|annotate <json>|status> (got '{other}')"
         )),
     }
 }
@@ -430,8 +441,12 @@ fn handle_voice_cli(args: &[String]) -> Result<(), String> {
                 "{}",
                 serde_json::json!({
                     "gigaam_installed": ai::voice::is_gigaam_installed(),
+                    "gigaam_vad_installed": ai::voice::is_gigaam_vad_installed(),
+                    "openwakeword_installed": ai::voice::is_openwakeword_installed(),
+                    "onnxruntime_lib": ai::voice::find_onnxruntime_lib(),
                     "model_dir": ai::voice::gigaam_model_dir(),
-                    "venv_python": ai::voice::gigaam_venv_python(),
+                    "vad_dir": ai::voice::gigaam_vad_dir(),
+                    "openwakeword_dir": ai::voice::openwakeword_dir(),
                 })
             );
             Ok(())

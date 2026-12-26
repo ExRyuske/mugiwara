@@ -110,6 +110,14 @@ struct HyprCursorPos {
 }
 
 impl HyprlandBackend {
+    pub fn fallback_unconnected() -> Self {
+        Self {
+            socket_path: PathBuf::new(),
+            lua_mode: Cell::new(None),
+            monitors_cache: RefCell::new(None),
+        }
+    }
+
     pub fn detect() -> Option<Self> {
         let runtime = env::var("XDG_RUNTIME_DIR").ok()?;
         let hypr_dir = PathBuf::from(&runtime).join("hypr");
@@ -506,19 +514,6 @@ impl CompositorBackend for HyprlandBackend {
                 "hl.dispatch(hl.dsp.window.bring_to_top())",
                 "dispatch bringactivetotop",
             );
-        }
-        res
-    }
-
-    fn clear_window_fullscreen(&self, id: &str) -> Result<(), String> {
-        let esc = escape_lua_single(id);
-        let lua = format!(
-            "hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.fullscreen_state({{ internal = 0, client = 0 }}))"
-        );
-        let legacy = format!("dispatch focuswindow address:{id}");
-        let res = self.exec_lua_or_legacy(&lua, &legacy);
-        if self.lua_mode.get() == Some(false) {
-            let _ = self.hypr_cmd("dispatch fullscreenstate 0 0");
         }
         res
     }
