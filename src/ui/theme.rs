@@ -180,7 +180,6 @@ fn theme_files_fingerprint() -> u128 {
         "gtk-3.0/noctalia.css",
         "kdeglobals",
         "qt6ct/qt6ct.conf",
-        "qt5ct/qt5ct.conf",
     ] {
         let p = cfg.join(rel);
         let stamp = fs::metadata(&p)
@@ -320,43 +319,42 @@ fn parse_hypr_color_token(tok: &str) -> Option<(u8, u8, u8)> {
 }
 
 fn apply_qtct_accent_fallback(cfg: &Path, raw: &mut RawColors) {
-    for rel in ["qt6ct/qt6ct.conf", "qt5ct/qt5ct.conf"] {
-        let conf_path = cfg.join(rel);
-        let Ok(conf) = fs::read_to_string(&conf_path) else {
+    let conf_path = cfg.join("qt6ct/qt6ct.conf");
+    let Ok(conf) = fs::read_to_string(&conf_path) else {
+        return;
+    };
+    let Some(scheme_path) = conf.lines().find_map(|line| {
+        let t = line.trim();
+        t.strip_prefix("color_scheme_path=").map(str::trim)
+    }) else {
+        return;
+    };
+    if scheme_path.is_empty() {
+        return;
+    }
+    let sp = if Path::new(scheme_path).is_absolute() {
+        PathBuf::from(scheme_path)
+    } else {
+        cfg.join(scheme_path)
+    };
+    let Ok(scheme) = fs::read_to_string(&sp) else {
+        return;
+    };
+    let mut in_section = false;
+    for line in scheme.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_section = t == "[ColorScheme]";
             continue;
-        };
-        let Some(scheme_path) = conf.lines().find_map(|line| {
-            let t = line.trim();
-            t.strip_prefix("color_scheme_path=").map(str::trim)
-        }) else {
+        }
+        if !in_section {
             continue;
-        };
-        let sp = if scheme_path.is_empty() {
-            continue;
-        } else if Path::new(scheme_path).is_absolute() {
-            PathBuf::from(scheme_path)
-        } else {
-            cfg.join(scheme_path)
-        };
-        let Ok(scheme) = fs::read_to_string(&sp) else {
-            continue;
-        };
-        let mut in_section = false;
-        for line in scheme.lines() {
-            let t = line.trim();
-            if t.starts_with('[') && t.ends_with(']') {
-                in_section = t == "[ColorScheme]";
-                continue;
-            }
-            if !in_section {
-                continue;
-            }
-            if let Some(val) = t.strip_prefix("active_colors=") {
-                if let Some(entry) = val.split(',').nth(12) {
-                    if let Some(c) = parse_hypr_color_token(entry.trim().trim_start_matches('#')) {
-                        raw.accent = Some(c);
-                        return;
-                    }
+        }
+        if let Some(val) = t.strip_prefix("active_colors=") {
+            if let Some(entry) = val.split(',').nth(12) {
+                if let Some(c) = parse_hypr_color_token(entry.trim().trim_start_matches('#')) {
+                    raw.accent = Some(c);
+                    return;
                 }
             }
         }

@@ -11,7 +11,7 @@ mod wpe_ctrl;
 
 use surface::{
     ActiveMode, CallbackKind, ExtCapJob, ExtToplevelEntry, FracScaleTarget, LayerSurfaceBuf,
-    MagnifierState, OutputEntry, PendingClipSource, PointerSurface, WlrCapJob,
+    OutputEntry, PointerSurface,
 };
 
 use crate::apps::icons::{IconCache, PrewarmedIcons};
@@ -25,7 +25,7 @@ use crate::ipc::{
 };
 use crate::ocr::{notify_ocr, run_ocr};
 use crate::ui::dock::{DockHit, DockItem, DockState};
-use crate::ui::draw::{fill_rect, render_snap_preview, TextRenderer};
+use crate::ui::draw::{render_snap_preview, TextRenderer};
 use crate::ui::overview::{
     build_overview_bg_pixmap, ease_out_cubic, ease_out_quart, ease_out_quint, DraggedWindow,
     HitTarget, OpenFolderKind, OverlayViewMode, OverviewState, OverviewWindow, RectF, RootGridItem,
@@ -38,7 +38,7 @@ use crate::wayland::capture::{
     convert_shm_to_pixmap, crop_pixmap, encode_png_opaque, notify_screenshot,
     pick_preferred_shm_format, save_screenshot_file,
 };
-use crate::wayland::clipboard::{fallback_wl_copy, fallback_wl_copy_text, ClipboardData};
+use crate::wayland::clipboard::ClipboardData;
 use crate::wayland::keyboard::{KeyAction, KeyboardState};
 use crate::wayland::shm::{BufferSlot, DoubleBuffer, ShmBuffer};
 use crate::windows::{
@@ -54,7 +54,7 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FilterQuality, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
@@ -84,14 +84,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
-use wayland_protocols_wlr::data_control::v1::client::{
-    zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
-    zwlr_data_control_source_v1,
-};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
-use wayland_protocols_wlr::screencopy::v1::client::{
-    zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
-};
 
 type CachedOverviewBg = (u32, u32, crate::ui::theme::SystemPalette, u64, Pixmap);
 
@@ -131,18 +124,14 @@ struct AppState {
     ext_top_src_mgr: Option<
         ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
     >,
-    wlr_screencopy_mgr: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
 
     ext_data_mgr: Option<ext_data_control_manager_v1::ExtDataControlManagerV1>,
     ext_data_dev: Option<ext_data_control_device_v1::ExtDataControlDeviceV1>,
-    wlr_data_mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
-    wlr_data_dev: Option<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1>,
 
     // Tracked protocol state
     outputs: Vec<OutputEntry>,
     ext_toplevels: Vec<ExtToplevelEntry>,
     ext_caps: HashMap<u64, ExtCapJob>,
-    wlr_caps: HashMap<u64, WlrCapJob>,
     next_cap_id: u64,
     thumb_cache: HashMap<String, Pixmap>,
     async_cap_map: HashMap<u64, String>,
@@ -155,7 +144,7 @@ struct AppState {
     pointer_enter_serial: u32,
     pointer_active: bool,
     clipboard: ClipboardData,
-    clip_source: PendingClipSource,
+    clip_source: Option<ext_data_control_source_v1::ExtDataControlSourceV1>,
 
     // Active overlay & animation state
     overlay: Option<LayerSurfaceBuf>,
@@ -195,7 +184,7 @@ struct AppState {
     pending_activate: Option<(WindowInfo, String)>,
     pending_actions: Vec<KeyAction>,
     wpe_steam_config_path: Option<std::path::PathBuf>,
-    wpe_cfg_mtime: Option<std::time::SystemTime>,
+    wpe_cfg_sig: Option<(std::time::SystemTime, u64, u64)>,
     last_wpe_check: Option<Instant>,
     quit_requested: bool,
 }
@@ -259,15 +248,11 @@ impl AppState {
             ext_copy_mgr: None,
             ext_out_src_mgr: None,
             ext_top_src_mgr: None,
-            wlr_screencopy_mgr: None,
             ext_data_mgr: None,
             ext_data_dev: None,
-            wlr_data_mgr: None,
-            wlr_data_dev: None,
             outputs: Vec::new(),
             ext_toplevels: Vec::new(),
             ext_caps: HashMap::new(),
-            wlr_caps: HashMap::new(),
             next_cap_id: 1,
             thumb_cache: HashMap::new(),
             async_cap_map: HashMap::new(),
@@ -278,10 +263,7 @@ impl AppState {
             pointer_enter_serial: 0,
             pointer_active: false,
             clipboard: ClipboardData::default(),
-            clip_source: PendingClipSource {
-                ext: None,
-                wlr: None,
-            },
+            clip_source: None,
             overlay: None,
             active_mode: ActiveMode::None,
             pointer_surface: PointerSurface::None,
@@ -319,7 +301,7 @@ impl AppState {
             pending_activate: None,
             pending_actions: Vec::new(),
             wpe_steam_config_path: crate::wallpaper_engine::steam_wpe_config_path(),
-            wpe_cfg_mtime: None,
+            wpe_cfg_sig: None,
             last_wpe_check: None,
             quit_requested: false,
         }
@@ -335,7 +317,6 @@ impl AppState {
             ActiveMode::Switcher(_) => "switcher",
             ActiveMode::Settings(_) => "settings",
             ActiveMode::Screenshot(_) => "screenshot",
-            ActiveMode::Magnifier(_) => "magnifier",
         }
     }
 
@@ -343,11 +324,6 @@ impl AppState {
         if let (Some(mgr), Some(seat)) = (&self.ext_data_mgr, &self.seat) {
             if self.ext_data_dev.is_none() {
                 self.ext_data_dev = Some(mgr.get_data_device(seat, qh, ()));
-            }
-        }
-        if let (Some(mgr), Some(seat)) = (&self.wlr_data_mgr, &self.seat) {
-            if self.wlr_data_dev.is_none() {
-                self.wlr_data_dev = Some(mgr.get_data_device(seat, qh, ()));
             }
         }
     }
@@ -1311,7 +1287,7 @@ impl AppState {
         eq: &mut EventQueue<Self>,
     ) -> Result<(), String> {
         crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
-        // Only hide an existing screenshot overlay; when launched from Overview/AppGrid/Magnifier,
+        // Only hide an existing screenshot overlay; when launched from Overview/AppGrid,
         // capture the active output FIRST so the screenshot captures Overview itself!
         if matches!(self.active_mode, ActiveMode::Screenshot(_)) {
             self.close_overlay();
@@ -1370,54 +1346,15 @@ impl AppState {
                     self.close_overlay();
                 }
             }
-            ActiveMode::Screenshot(_)
-            | ActiveMode::Magnifier(_)
-            | ActiveMode::Switcher(_)
-            | ActiveMode::Settings(_) => {
+            ActiveMode::Screenshot(_) | ActiveMode::Switcher(_) | ActiveMode::Settings(_) => {
                 self.close_overlay();
             }
         }
         Ok(self.mode_name())
     }
 
-    fn apply_zoom(
-        &mut self,
-        factor: f64,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-    ) -> Result<bool, String> {
-        if self.compositor_backend.set_zoom(factor)? {
-            return Ok(true);
-        }
-        // Fallback Wayland magnifier for compositors without native zoom (e.g. Sway, Niri)
-        if factor <= 1.01 {
-            if matches!(self.active_mode, ActiveMode::Magnifier(_)) {
-                self.close_overlay();
-            }
-            return Ok(false);
-        }
-        if let ActiveMode::Magnifier(mag) = &mut self.active_mode {
-            mag.factor = factor;
-            self.needs_redraw = true;
-            return Ok(false);
-        }
-        let frozen = self
-            .capture_active_output(qh, eq, 450)
-            .ok_or("failed to capture screen for magnifier fallback")?;
-        self.open_overlay_surface(
-            qh,
-            eq,
-            "strawhat-magnifier",
-            zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand,
-        )?;
-        self.active_mode = ActiveMode::Magnifier(MagnifierState {
-            frozen,
-            factor,
-            pointer_x: self.pointer_x,
-            pointer_y: self.pointer_y,
-        });
-        self.needs_redraw = true;
-        Ok(false)
+    fn apply_zoom(&mut self, factor: f64) -> Result<(), String> {
+        self.compositor_backend.set_zoom(factor)
     }
 
     fn handle_key_action(
@@ -1597,12 +1534,6 @@ impl AppState {
                 },
                 _ => {}
             },
-            ActiveMode::Magnifier(_) => {
-                if action == KeyAction::Escape {
-                    self.zoom.reset();
-                    self.close_overlay();
-                }
-            }
             ActiveMode::Screenshot(ss) => match action {
                 KeyAction::Escape => self.close_overlay(),
                 KeyAction::Enter => {
@@ -2121,11 +2052,8 @@ impl AppState {
         if button == BTN_RIGHT && pressed {
             if matches!(
                 self.active_mode,
-                ActiveMode::Screenshot(_) | ActiveMode::Magnifier(_) | ActiveMode::Switcher(_)
+                ActiveMode::Screenshot(_) | ActiveMode::Switcher(_)
             ) {
-                if matches!(self.active_mode, ActiveMode::Magnifier(_)) {
-                    self.zoom.reset();
-                }
                 if matches!(self.active_mode, ActiveMode::Switcher(_)) {
                     self.last_switcher_commit = Some(Instant::now());
                 }
@@ -2189,7 +2117,7 @@ impl AppState {
         let py = self.pointer_y * scale;
 
         match &mut self.active_mode {
-            ActiveMode::None | ActiveMode::Magnifier(_) => {}
+            ActiveMode::None => {}
             ActiveMode::Switcher(sw) => {
                 if pressed {
                     match sw.hit_test(px, py) {
@@ -2256,13 +2184,29 @@ impl AppState {
                             self.needs_redraw = true;
                         }
                         Some(SettingsHit::WpeLaunchSteamUi) => {
-                            match crate::wallpaper_engine::launch_steam_wpe_ui() {
-                                Ok(()) => {
-                                    self.close_overlay();
-                                }
-                                Err(e) => {
-                                    st.set_status(e, true);
-                                    self.needs_redraw = true;
+                            let existing_we = self.current_windows().into_iter().find(|w| {
+                                let app = w.app_id.to_ascii_lowercase();
+                                let title = w.title.to_ascii_lowercase();
+                                app.contains("wallpaperui")
+                                    || app.contains("wallpaper engine")
+                                    || title.contains("wallpaperui")
+                                    || title.contains("wallpaper engine")
+                            });
+                            if let Some(win) = existing_we {
+                                let fallback_ws = win.workspace_id.clone();
+                                self.close_overlay();
+                                self.pending_activate = Some((win, fallback_ws));
+                            } else {
+                                match crate::wallpaper_engine::launch_steam_wpe_ui() {
+                                    Ok(()) => {
+                                        self.close_overlay();
+                                    }
+                                    Err(e) => {
+                                        if let ActiveMode::Settings(s) = &mut self.active_mode {
+                                            s.set_status(e, true);
+                                        }
+                                        self.needs_redraw = true;
+                                    }
                                 }
                             }
                         }
@@ -2287,7 +2231,7 @@ impl AppState {
                                 crate::wallpaper_engine::steam_wpe_config_path();
                             let _ = self.config.save();
                             if self.config.wallpaper_engine.sync_steam_ui {
-                                self.wpe_cfg_mtime = None;
+                                self.wpe_cfg_sig = None;
                                 let _ = self.sync_from_steam_wpe_now();
                             }
                             if let ActiveMode::Settings(s) = &mut self.active_mode {
@@ -2304,7 +2248,7 @@ impl AppState {
                                     crate::config::WallpaperEngineConfig::default();
                                 let _ = self.config.save();
                                 let _ = crate::wallpaper_engine::stop_wallpaper();
-                                self.wpe_cfg_mtime = None;
+                                self.wpe_cfg_sig = None;
                                 self.wallpaper_cache.set_wpe_bg(None);
                                 self.reusable_overview_bg = None;
                                 st.refresh_wpe();
@@ -2914,9 +2858,6 @@ impl AppState {
             ActiveMode::Screenshot(state) => {
                 state.render(&mut pixmap, ui_scale, &mut self.text);
             }
-            ActiveMode::Magnifier(state) => {
-                render_magnifier(&mut pixmap, state);
-            }
         }
 
         let ok = ov.commit_pixmap(
@@ -3115,29 +3056,25 @@ impl AppState {
                 IpcResponse::ok_data(json!({ "mode": self.mode_name() }))
             }
             IpcCommand::ZoomIn => {
-                if self.compositor_backend.name() == "hyprland" {
-                    self.zoom.sync_from(self.compositor_backend.as_ref());
-                }
+                self.zoom.sync_from(self.compositor_backend.as_ref());
                 let next = self.zoom.next_in();
-                match self.apply_zoom(next, qh, eq) {
-                    Ok(native) => IpcResponse::ok_data(json!({ "zoom": next, "native": native })),
+                match self.apply_zoom(next) {
+                    Ok(()) => IpcResponse::ok_data(json!({ "zoom": next })),
                     Err(e) => IpcResponse::err(e),
                 }
             }
             IpcCommand::ZoomOut => {
-                if self.compositor_backend.name() == "hyprland" {
-                    self.zoom.sync_from(self.compositor_backend.as_ref());
-                }
+                self.zoom.sync_from(self.compositor_backend.as_ref());
                 let next = self.zoom.next_out();
-                match self.apply_zoom(next, qh, eq) {
-                    Ok(native) => IpcResponse::ok_data(json!({ "zoom": next, "native": native })),
+                match self.apply_zoom(next) {
+                    Ok(()) => IpcResponse::ok_data(json!({ "zoom": next })),
                     Err(e) => IpcResponse::err(e),
                 }
             }
             IpcCommand::ZoomReset => {
                 let next = self.zoom.reset();
-                match self.apply_zoom(next, qh, eq) {
-                    Ok(native) => IpcResponse::ok_data(json!({ "zoom": next, "native": native })),
+                match self.apply_zoom(next) {
+                    Ok(()) => IpcResponse::ok_data(json!({ "zoom": next })),
                     Err(e) => IpcResponse::err(e),
                 }
             }
@@ -3224,9 +3161,7 @@ impl AppState {
                         "layer_shell": self.layer_shell.is_some(),
                         "ext_image_copy_capture": self.ext_copy_mgr.is_some() && self.ext_out_src_mgr.is_some(),
                         "ext_toplevel_capture": self.ext_copy_mgr.is_some() && self.ext_top_src_mgr.is_some(),
-                        "wlr_screencopy": self.wlr_screencopy_mgr.is_some(),
                         "ext_data_control": self.ext_data_mgr.is_some(),
-                        "wlr_data_control": self.wlr_data_mgr.is_some(),
                         "ext_foreign_toplevel_list": self.ext_toplevel_list.is_some(),
                     }
                 }))
@@ -3238,34 +3173,6 @@ impl AppState {
             }
         }
     }
-}
-
-fn render_magnifier(pixmap: &mut Pixmap, mag: &MagnifierState) {
-    let w = pixmap.width() as f32;
-    let h = pixmap.height() as f32;
-    let fw = mag.frozen.width() as f32;
-    let fh = mag.frozen.height() as f32;
-    let z = mag.factor as f32;
-    let nx = (mag.pointer_x / w.max(1.0)).clamp(0.0, 1.0);
-    let ny = (mag.pointer_y / h.max(1.0)).clamp(0.0, 1.0);
-    let sx = (w / fw.max(1.0)) * z;
-    let sy = (h / fh.max(1.0)) * z;
-    // Smooth proportional camera panning across the entire output (KDE/macOS style).
-    let tx = -nx * (fw * sx - w).max(0.0);
-    let ty = -ny * (fh * sy - h).max(0.0);
-    fill_rect(pixmap, 0.0, 0.0, w, h, Color::BLACK);
-    let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
-        ..PixmapPaint::default()
-    };
-    pixmap.draw_pixmap(
-        0,
-        0,
-        mag.frozen.as_ref(),
-        &paint,
-        Transform::from_scale(sx, sy).post_translate(tx, ty),
-        None,
-    );
 }
 
 pub fn run_daemon(config: Config) -> Result<(), String> {
@@ -3302,18 +3209,26 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             16.0 / 10.0
         };
 
-    // Launch configured Wallpaper Engine background if enabled and not already running.
-    if state.config.wallpaper_engine.enabled && !state.config.wallpaper_engine.bg.is_empty() {
+    // Sync from Steam Wallpaper Engine first when enabled, otherwise launch configured background.
+    if state.config.wallpaper_engine.sync_steam_ui && state.wpe_steam_config_path.is_some() {
+        let sync_res = state.sync_from_steam_wpe_now();
+        if sync_res.is_err()
+            && state.config.wallpaper_engine.enabled
+            && !state.config.wallpaper_engine.bg.is_empty()
+        {
+            let wpe_bg = state.config.wallpaper_engine.bg.clone();
+            state.wallpaper_cache.set_wpe_bg(Some(wpe_bg));
+            if !crate::wallpaper_engine::is_running() {
+                let _ = state.apply_wpe_config_now();
+            }
+        }
+    } else if state.config.wallpaper_engine.enabled && !state.config.wallpaper_engine.bg.is_empty()
+    {
         let wpe_bg = state.config.wallpaper_engine.bg.clone();
         state.wallpaper_cache.set_wpe_bg(Some(wpe_bg));
         if !crate::wallpaper_engine::is_running() {
             let _ = state.apply_wpe_config_now();
         }
-    } else if state.config.wallpaper_engine.sync_steam_ui
-        && state.wpe_steam_config_path.is_some()
-        && !crate::wallpaper_engine::is_running()
-    {
-        let _ = state.sync_from_steam_wpe_now();
     }
 
     // Prewarm wallpaper derivatives and app icons on a background thread.
@@ -3535,7 +3450,7 @@ fn event_loop(
             bump(next_caret.as_millis() as i64);
         }
         if state.config.wallpaper_engine.sync_steam_ui {
-            bump(1500);
+            bump(500);
         }
         if state.anim_start.is_some() || state.ws_anim_start.is_some() {
             bump(8);

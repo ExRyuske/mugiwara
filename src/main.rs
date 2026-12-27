@@ -187,22 +187,11 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         "quit" | "stop" => send_and_print(&IpcCommand::Quit),
         "setup" => {
             let mut apply = false;
-            let mut comp = "auto".to_string();
             let mut mode: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
                     "--apply" => apply = true,
-                    "--compositor" => {
-                        i += 1;
-                        comp = args
-                            .get(i)
-                            .cloned()
-                            .ok_or("missing value after --compositor")?;
-                    }
-                    other if other.starts_with("--compositor=") => {
-                        comp = other.trim_start_matches("--compositor=").to_string();
-                    }
                     "--mode" => {
                         i += 1;
                         mode = Some(args.get(i).cloned().ok_or("missing value after --mode")?);
@@ -215,7 +204,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             let resolved_mode = mode.unwrap_or_else(|| Config::load().window_mode);
-            setup::run_setup(&comp, &resolved_mode, apply)
+            setup::run_setup(&resolved_mode, apply)
         }
         "version" | "-V" | "--version" => {
             println!("strawhat {}", env!("CARGO_PKG_VERSION"));
@@ -288,6 +277,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 cfg.wallpaper_engine.monitors.insert(m, bg.clone());
             } else {
                 cfg.wallpaper_engine.bg = bg.clone();
+                cfg.wallpaper_engine.monitors.clear();
             }
             cfg.save()?;
             if send_command(&IpcCommand::WallpaperReload).is_ok() {
@@ -423,14 +413,14 @@ USAGE:
     strawhat search <query>                  Open search overlay with query
     strawhat close                           Close active overlay
     strawhat window <action>                 Window control: maximize|restore-or-minimize|minimize-active|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
-    strawhat zoom <in|out|reset>             Zoom toward cursor (native or fallback)
+    strawhat zoom <in|out|reset>             Zoom toward cursor
     strawhat screenshot [region|ocr|full]    Capture/draw/OCR -> clipboard + folder
     strawhat ocr-full                        Run multilingual OCR on full screen
     strawhat ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
     strawhat ocr-worker <png> [langs]        Internal subprocess OCR runner
     strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine natively
     strawhat status                          Show daemon status & active protocols
-    strawhat setup [--apply] [--compositor] [--mode floating|tiling]
+    strawhat setup [--apply] [--mode floating|tiling]
     strawhat quit                            Stop running daemon
     strawhat -V, --version                   Print version"#,
         env!("CARGO_PKG_VERSION")

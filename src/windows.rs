@@ -529,8 +529,8 @@ mod tests {
             y: 0,
             width: 1280,
             height: 800,
-            reserved: [0, 35, 0, 0],
             scale: 1.0,
+            reserved: [0, 35, 0, 0],
             focused: true,
         };
         let wa = mon.work_area();

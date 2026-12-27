@@ -1,6 +1,6 @@
 use super::{CompositorBackend, MonitorInfo, WindowInfo, WorkspaceInfo};
 use serde::Deserialize;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 pub struct HyprlandBackend {
     socket_path: PathBuf,
-    lua_mode: Cell<Option<bool>>,
     monitors_cache: RefCell<Option<(Instant, Vec<HyprMonitor>)>>,
 }
 
@@ -29,18 +28,14 @@ struct HyprMonitor {
     width: i32,
     #[serde(default)]
     height: i32,
-    #[serde(default)]
-    reserved: [i32; 4],
     #[serde(default = "default_scale")]
     scale: f64,
+    #[serde(default)]
+    reserved: [i32; 4],
     #[serde(default)]
     focused: bool,
     #[serde(default, rename = "activeWorkspace")]
     active_workspace: Option<HyprWsRef>,
-}
-
-fn default_scale() -> f64 {
-    1.0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,10 +53,6 @@ struct HyprWorkspace {
     #[serde(default, rename = "type")]
     ws_type: String,
     name: String,
-    #[serde(default)]
-    monitor: String,
-    #[serde(default)]
-    windows: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,8 +79,6 @@ struct HyprClient {
     #[serde(default, rename = "allowedOverFullscreen")]
     allowed_over_fullscreen: bool,
     #[serde(default)]
-    pid: i32,
-    #[serde(default)]
     class: String,
     #[serde(default)]
     title: String,
@@ -113,11 +102,14 @@ struct HyprCursorPos {
     y: i32,
 }
 
+fn default_scale() -> f64 {
+    1.0
+}
+
 impl HyprlandBackend {
     pub fn fallback_unconnected() -> Self {
         Self {
             socket_path: PathBuf::new(),
-            lua_mode: Cell::new(None),
             monitors_cache: RefCell::new(None),
         }
     }
@@ -131,7 +123,6 @@ impl HyprlandBackend {
                 if candidate.exists() {
                     return Some(Self {
                         socket_path: candidate,
-                        lua_mode: Cell::new(None),
                         monitors_cache: RefCell::new(None),
                     });
                 }
@@ -153,7 +144,6 @@ impl HyprlandBackend {
         }
         best.map(|(_, socket_path)| Self {
             socket_path,
-            lua_mode: Cell::new(None),
             monitors_cache: RefCell::new(None),
         })
     }
@@ -178,21 +168,8 @@ impl HyprlandBackend {
         Ok(out)
     }
 
-    fn exec_lua_or_legacy(&self, lua_code: &str, legacy_cmd: &str) -> Result<(), String> {
-        if self.lua_mode.get() != Some(false) {
-            let res = self.hypr_cmd(&format!("eval {lua_code}"))?;
-            let trimmed = res.trim();
-            if trimmed == "ok" || trimmed.is_empty() {
-                self.lua_mode.set(Some(true));
-                return Ok(());
-            }
-            if !trimmed.to_ascii_lowercase().contains("unknown request") {
-                self.lua_mode.set(Some(true));
-                return Err(trimmed.to_string());
-            }
-            self.lua_mode.set(Some(false));
-        }
-        let res = self.hypr_cmd(legacy_cmd)?;
+    fn exec_lua(&self, lua_code: &str) -> Result<(), String> {
+        let res = self.hypr_cmd(&format!("eval {lua_code}"))?;
         let trimmed = res.trim();
         if trimmed == "ok" || trimmed.is_empty() {
             Ok(())
@@ -287,43 +264,21 @@ impl HyprlandBackend {
         if to_lower.is_empty() {
             return;
         }
-        if self.lua_mode.get() != Some(false) {
-            let lua = to_lower
-                .iter()
-                .map(|addr| {
-                    let esc = escape_lua_single(addr);
-                    format!("hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'bottom', window = 'address:{esc}' }}))")
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            let first = escape_lua_single(&to_lower[0]);
-            if self
-                .exec_lua_or_legacy(
-                    &lua,
-                    &format!("dispatch alterzorder bottom,address:{first}"),
-                )
-                .is_ok()
-            {
-                return;
-            }
-        }
-        for addr in to_lower {
-            let _ = self.hypr_cmd(&format!("dispatch alterzorder bottom,address:{addr}"));
-        }
+        let lua = to_lower
+            .iter()
+            .map(|addr| {
+                let esc = escape_lua_single(addr);
+                format!("hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'bottom', window = 'address:{esc}' }}))")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let _ = self.exec_lua(&lua);
     }
 
     fn has_hyprbars_loaded(&self) -> bool {
-        if let Ok(raw) = self.hypr_cmd("j/plugins") {
-            if raw.to_ascii_lowercase().contains("hyprbars") {
-                return true;
-            }
-        }
-        if let Ok(raw) = self.hypr_cmd("plugins list") {
-            if raw.to_ascii_lowercase().contains("hyprbars") {
-                return true;
-            }
-        }
-        false
+        self.hypr_cmd("j/plugins")
+            .map(|raw| raw.to_ascii_lowercase().contains("hyprbars"))
+            .unwrap_or(false)
     }
 }
 
@@ -350,30 +305,7 @@ impl CompositorBackend for HyprlandBackend {
 
     fn hide_special_minimized(&self) {
         let lua = "local sp = hl.get_active_special_workspace(); if sp and sp.name == 'special:minimized' then hl.dispatch(hl.dsp.workspace.toggle_special('minimized')) end";
-        if self.lua_mode.get() != Some(false)
-            && self
-                .exec_lua_or_legacy(lua, "togglespecialworkspace minimized")
-                .is_ok()
-        {
-            return;
-        }
-        // Legacy fallback: only toggle when special:minimized is currently active
-        let is_active = self
-            .hypr_cmd("j/monitors")
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok())
-            .map(|ms| {
-                ms.iter().any(|m| {
-                    m.get("specialWorkspace")
-                        .and_then(|sw| sw.get("name"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("special:minimized")
-                })
-            })
-            .unwrap_or(false);
-        if is_active {
-            let _ = self.hypr_cmd("dispatch togglespecialworkspace minimized");
-        }
+        let _ = self.exec_lua(lua);
     }
 
     fn restore_minimized_window(&self, id: &str, target_workspace: &str) -> Result<(), String> {
@@ -393,8 +325,8 @@ impl CompositorBackend for HyprlandBackend {
                 y: m.y,
                 width: m.width,
                 height: m.height,
+                scale: m.scale,
                 reserved: m.reserved,
-                scale: if m.scale > 0.0 { m.scale } else { 1.0 },
                 focused: m.focused,
             })
             .collect()
@@ -425,9 +357,7 @@ impl CompositorBackend for HyprlandBackend {
                 WorkspaceInfo {
                     id: id_num.to_string(),
                     name: w.name,
-                    monitor: w.monitor,
                     active: active_ids.contains(&id_num),
-                    window_count: w.windows,
                 }
             })
             .collect()
@@ -459,15 +389,15 @@ impl CompositorBackend for HyprlandBackend {
         list.sort_by_key(|c| c.focus_history_id);
         list.into_iter()
             .map(|c| {
-                let (ws_id, ws_name, minimized) = match c.workspace {
+                let (ws_id, minimized) = match c.workspace {
                     Some(w) => {
                         let is_min = w.name.contains("minimized");
                         let id_str =
                             w.id.map(|id| id.to_string())
                                 .unwrap_or_else(|| w.name.clone());
-                        (id_str, w.name, is_min)
+                        (id_str, is_min)
                     }
-                    None => (String::new(), String::new(), false),
+                    None => (String::new(), false),
                 };
                 let monitor = mon_map.get(&c.monitor).cloned().unwrap_or_default();
                 let stable_id = if c.stable_id.is_empty() {
@@ -485,7 +415,6 @@ impl CompositorBackend for HyprlandBackend {
                     },
                     app_id: c.class,
                     workspace_id: ws_id,
-                    workspace_name: ws_name,
                     monitor,
                     x: c.at[0],
                     y: c.at[1],
@@ -495,7 +424,6 @@ impl CompositorBackend for HyprlandBackend {
                     focused: c.focus_history_id == 0 && !minimized,
                     minimized,
                     fullscreen: c.fullscreen != 0,
-                    pid: c.pid,
                 }
             })
             .collect()
@@ -510,19 +438,12 @@ impl CompositorBackend for HyprlandBackend {
         if is_fs {
             self.lower_windows_over_fullscreen_in(&clients, id);
             let lua = format!("hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }}))");
-            let legacy = format!("dispatch focuswindow address:{id}");
-            return self.exec_lua_or_legacy(&lua, &legacy);
+            return self.exec_lua(&lua);
         }
         let lua = format!(
             "hl.dispatch(hl.dsp.focus({{ window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'top', window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.bring_to_top())"
         );
-        let legacy = format!("dispatch focuswindow address:{id}");
-        self.exec_lua_or_legacy(&lua, &legacy)?;
-        if self.lua_mode.get() == Some(false) {
-            let _ = self.hypr_cmd(&format!("dispatch alterzorder top,address:{id}"));
-            let _ = self.hypr_cmd("dispatch bringactivetotop");
-        }
-        Ok(())
+        self.exec_lua(&lua)
     }
 
     fn lower_windows_over_fullscreen(&self, fs_window_id: &str) {
@@ -533,8 +454,7 @@ impl CompositorBackend for HyprlandBackend {
     fn close_window(&self, id: &str) -> Result<(), String> {
         let esc = escape_lua_single(id);
         let lua = format!("hl.dispatch(hl.dsp.window.close({{ window = 'address:{esc}' }}))");
-        let legacy = format!("dispatch closewindow address:{id}");
-        self.exec_lua_or_legacy(&lua, &legacy)
+        self.exec_lua(&lua)
     }
 
     fn switch_workspace(&self, id: &str) -> Result<(), String> {
@@ -546,8 +466,7 @@ impl CompositorBackend for HyprlandBackend {
             };
         let esc = escape_lua_single(&target);
         let lua = format!("hl.dispatch(hl.dsp.focus({{ workspace = '{esc}' }}))");
-        let legacy = format!("dispatch workspace {target}");
-        self.exec_lua_or_legacy(&lua, &legacy)
+        self.exec_lua(&lua)
     }
 
     fn move_window_to_workspace(
@@ -570,13 +489,7 @@ impl CompositorBackend for HyprlandBackend {
         let lua = format!(
             "hl.dispatch(hl.dsp.window.move({{ workspace = '{esc_ws}', follow = {follow}, window = 'address:{esc_id}' }}))"
         );
-        let legacy_verb = if silent {
-            "movetoworkspacesilent"
-        } else {
-            "movetoworkspace"
-        };
-        let legacy = format!("dispatch {legacy_verb} {target},address:{id}");
-        self.exec_lua_or_legacy(&lua, &legacy)
+        self.exec_lua(&lua)
     }
 
     fn set_window_floating(&self, id: &str, floating: bool) -> Result<(), String> {
@@ -585,9 +498,7 @@ impl CompositorBackend for HyprlandBackend {
         let lua = format!(
             "hl.dispatch(hl.dsp.window.float({{ action = '{action}', window = 'address:{esc_id}' }}))"
         );
-        let legacy_verb = if floating { "setfloating" } else { "settiled" };
-        let legacy = format!("dispatch {legacy_verb} address:{id}");
-        self.exec_lua_or_legacy(&lua, &legacy)
+        self.exec_lua(&lua)
     }
 
     fn set_window_geometry(&self, id: &str, x: i32, y: i32, w: i32, h: i32) -> Result<(), String> {
@@ -597,14 +508,12 @@ impl CompositorBackend for HyprlandBackend {
         let lua_resize = format!(
             "hl.dispatch(hl.dsp.window.resize({{ x = {cw}, y = {ch}, relative = false, window = 'address:{esc_id}' }}))"
         );
-        let legacy_resize = format!("dispatch resizewindowpixel exact {cw} {ch},address:{id}");
-        self.exec_lua_or_legacy(&lua_resize, &legacy_resize)?;
+        self.exec_lua(&lua_resize)?;
 
         let lua_move = format!(
             "hl.dispatch(hl.dsp.window.move({{ x = {x}, y = {y}, relative = false, window = 'address:{esc_id}' }}))"
         );
-        let legacy_move = format!("dispatch movewindowpixel exact {x} {y},address:{id}");
-        self.exec_lua_or_legacy(&lua_move, &legacy_move)
+        self.exec_lua(&lua_move)
     }
 
     fn bring_window_to_top(&self, id: &str) -> Result<(), String> {
@@ -612,15 +521,7 @@ impl CompositorBackend for HyprlandBackend {
         let lua = format!(
             "hl.dispatch(hl.dsp.window.alter_zorder({{ mode = 'top', window = 'address:{esc}' }})); hl.dispatch(hl.dsp.window.bring_to_top())"
         );
-        let legacy = format!("dispatch alterzorder top,address:{id}");
-        let res = self.exec_lua_or_legacy(&lua, &legacy);
-        if res.is_err() && self.lua_mode.get() == Some(false) {
-            return self.exec_lua_or_legacy(
-                "hl.dispatch(hl.dsp.window.bring_to_top())",
-                "dispatch bringactivetotop",
-            );
-        }
-        res
+        self.exec_lua(&lua)
     }
 
     fn cursor_pos(&self) -> Option<(i32, i32)> {
@@ -639,12 +540,10 @@ impl CompositorBackend for HyprlandBackend {
         }
     }
 
-    fn set_zoom(&self, factor: f64) -> Result<bool, String> {
+    fn set_zoom(&self, factor: f64) -> Result<(), String> {
         let clamped = factor.max(1.0);
         let lua = format!("hl.config({{ cursor = {{ zoom_factor = {clamped:.4} }} }})");
-        let legacy = format!("keyword cursor:zoom_factor {clamped:.4}");
-        self.exec_lua_or_legacy(&lua, &legacy)?;
-        Ok(true)
+        self.exec_lua(&lua)
     }
 }
 

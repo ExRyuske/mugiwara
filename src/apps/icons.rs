@@ -270,12 +270,10 @@ fn detect_system_icon_themes(bases: &[PathBuf]) -> Vec<String> {
             }
         }
     }
-    for rel in ["qt6ct/qt6ct.conf", "qt5ct/qt5ct.conf"] {
-        if let Ok(content) = fs::read_to_string(cfg.join(rel)) {
-            for line in content.lines() {
-                if let Some(val) = line.trim().strip_prefix("icon_theme=") {
-                    push_unique(val);
-                }
+    if let Ok(content) = fs::read_to_string(cfg.join("qt6ct/qt6ct.conf")) {
+        for line in content.lines() {
+            if let Some(val) = line.trim().strip_prefix("icon_theme=") {
+                push_unique(val);
             }
         }
     }

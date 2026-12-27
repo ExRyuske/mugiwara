@@ -63,14 +63,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for AppState {
                 "ext_foreign_toplevel_image_capture_source_manager_v1" => {
                     state.ext_top_src_mgr = Some(registry.bind(name, version.min(1), qh, ()));
                 }
-                "zwlr_screencopy_manager_v1" => {
-                    state.wlr_screencopy_mgr = Some(registry.bind(name, version.min(3), qh, ()));
-                }
                 "ext_data_control_manager_v1" => {
                     state.ext_data_mgr = Some(registry.bind(name, version.min(1), qh, ()));
-                }
-                "zwlr_data_control_manager_v1" => {
-                    state.wlr_data_mgr = Some(registry.bind(name, version.min(2), qh, ()));
                 }
                 _ => {}
             }
@@ -484,11 +478,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         };
                         state.set_cursor_shape(shape);
                     }
-                    ActiveMode::Magnifier(mag) => {
-                        mag.pointer_x = px;
-                        mag.pointer_y = py;
-                        state.needs_redraw = true;
-                    }
                     ActiveMode::None => {}
                 }
             }
@@ -893,54 +882,6 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, u64> 
     }
 }
 
-impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, u64> for AppState {
-    fn event(
-        state: &mut Self,
-        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-        event: zwlr_screencopy_frame_v1::Event,
-        cap_id: &u64,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        let Some(job) = state.wlr_caps.get_mut(cap_id) else {
-            return;
-        };
-        match event {
-            zwlr_screencopy_frame_v1::Event::Buffer {
-                format: WEnum::Value(fmt),
-                width,
-                height,
-                stride,
-            } => {
-                if job.format.is_none()
-                    || pick_preferred_shm_format(&[fmt]).is_some()
-                        && matches!(fmt, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888)
-                {
-                    job.width = width;
-                    job.height = height;
-                    job.stride = stride;
-                    job.format = Some(fmt);
-                }
-            }
-            zwlr_screencopy_frame_v1::Event::Flags {
-                flags: WEnum::Value(f),
-            } => {
-                job.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
-            }
-            zwlr_screencopy_frame_v1::Event::BufferDone => {
-                job.buffer_done = true;
-            }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                job.ready = true;
-            }
-            zwlr_screencopy_frame_v1::Event::Failed => {
-                job.failed = true;
-            }
-            _ => {}
-        }
-    }
-}
-
 impl Dispatch<ext_data_control_device_v1::ExtDataControlDeviceV1, ()> for AppState {
     fn event(
         _: &mut Self,
@@ -979,56 +920,8 @@ impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, ()> for AppSta
                 state.clipboard.send_to_fd(&mime_type, fd);
             }
             ext_data_control_source_v1::Event::Cancelled => {
-                if state.clip_source.ext.as_ref() == Some(proxy) {
-                    state.clip_source.ext = None;
-                    state.clipboard.clear();
-                }
-                proxy.destroy();
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for AppState {
-    fn event(
-        _: &mut Self,
-        _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
-        event: zwlr_data_control_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_device_v1::Event::Selection { id: Some(offer) }
-            | zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                offer.destroy();
-            }
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(AppState, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        proxy: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
-        event: zwlr_data_control_source_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.clipboard.send_to_fd(&mime_type, fd);
-            }
-            zwlr_data_control_source_v1::Event::Cancelled => {
-                if state.clip_source.wlr.as_ref() == Some(proxy) {
-                    state.clip_source.wlr = None;
+                if state.clip_source.as_ref() == Some(proxy) {
+                    state.clip_source = None;
                     state.clipboard.clear();
                 }
                 proxy.destroy();
@@ -1053,8 +946,5 @@ delegate_noop!(AppState: ignore ext_image_copy_capture_manager_v1::ExtImageCopyC
 delegate_noop!(AppState: ignore ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(AppState: ignore ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1);
 delegate_noop!(AppState: ignore ext_image_capture_source_v1::ExtImageCaptureSourceV1);
-delegate_noop!(AppState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
 delegate_noop!(AppState: ignore ext_data_control_manager_v1::ExtDataControlManagerV1);
 delegate_noop!(AppState: ignore ext_data_control_offer_v1::ExtDataControlOfferV1);
-delegate_noop!(AppState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
-delegate_noop!(AppState: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);

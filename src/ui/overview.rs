@@ -139,12 +139,10 @@ pub struct DraggedWindow {
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub struct CarouselSlot {
     pub ws_idx: usize,
     pub rect: RectF,
     pub scale: f32,
-    pub opacity: f32,
     pub is_center: bool,
 }
 
@@ -246,9 +244,7 @@ impl OverviewState {
             workspaces.push(WorkspaceInfo {
                 id: "1".to_string(),
                 name: "1".to_string(),
-                monitor: String::new(),
                 active: true,
-                window_count: windows.len(),
             });
         }
         let active_idx = workspaces.iter().position(|w| w.active).unwrap_or(0);
@@ -348,9 +344,7 @@ impl OverviewState {
             workspaces.push(WorkspaceInfo {
                 id: "1".to_string(),
                 name: "1".to_string(),
-                monitor: String::new(),
                 active: true,
-                window_count: windows.len(),
             });
         }
         let active_idx = workspaces.iter().position(|w| w.active).unwrap_or(0);
@@ -781,7 +775,6 @@ impl OverviewState {
 
     pub fn remove_window_by_id(&mut self, id: &str) {
         self.windows.retain(|w| w.info.id != id);
-        self.recompute_workspace_counts();
         self.windows_rev = self.windows_rev.wrapping_add(1);
         self.cached_stage = None;
         self.cached_stage_key = None;
@@ -792,28 +785,15 @@ impl OverviewState {
             return;
         };
         let ws_id = ws.id.clone();
-        let ws_name = ws.name.clone();
         if let Some(win) = self.windows.get_mut(win_idx) {
             win.display_ws_id = ws_id.clone();
             if !win.info.minimized {
                 win.info.workspace_id = ws_id;
-                win.info.workspace_name = ws_name;
             }
         }
-        self.recompute_workspace_counts();
         self.windows_rev = self.windows_rev.wrapping_add(1);
         self.cached_stage = None;
         self.cached_stage_key = None;
-    }
-
-    fn recompute_workspace_counts(&mut self) {
-        for ws in &mut self.workspaces {
-            ws.window_count = self
-                .windows
-                .iter()
-                .filter(|w| w.display_ws_id == ws.id)
-                .count();
-        }
     }
 
     pub fn render(
@@ -3285,12 +3265,10 @@ pub fn layout_workspace_carousel(
         let cx = stage_cx + diff * unit_step;
         let x = cx - w * 0.5;
         let y = stage_cy - h * 0.5;
-        let opacity = (1.0 - 0.35 * abs_d).clamp(0.4, 1.0);
         out.push(CarouselSlot {
             ws_idx,
             rect: RectF { x, y, w, h },
             scale,
-            opacity,
             is_center: diff.abs() < 0.45,
         });
     }
@@ -3571,7 +3549,6 @@ mod tests {
                     title: format!("Window {i}"),
                     app_id: "Alacritty".into(),
                     workspace_id: "1".into(),
-                    workspace_name: "1".into(),
                     monitor: "DP-1".into(),
                     x: 100,
                     y: 100,
@@ -3581,7 +3558,6 @@ mod tests {
                     focused: i == 0,
                     minimized: false,
                     fullscreen: false,
-                    pid: 0,
                 },
                 thumbnail: Some(th),
                 icon_name: None,
@@ -3592,16 +3568,12 @@ mod tests {
             WorkspaceInfo {
                 id: "1".into(),
                 name: "1".into(),
-                monitor: "DP-1".into(),
                 active: true,
-                window_count: 4,
             },
             WorkspaceInfo {
                 id: "2".into(),
                 name: "2".into(),
-                monitor: "DP-1".into(),
                 active: false,
-                window_count: 0,
             },
         ];
         let mut ov = OverviewState::new(

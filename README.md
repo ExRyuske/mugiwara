@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 3. On **Hyprland** in `floating` mode, compiles the patched **hyprbars** plugin to `~/.local/lib/strawhat/hyprbars.so` (vector Cairo `− □ ×` buttons, exact `%WIN%` targeting, `DragController` live Aero Snap preview, fullscreen drag/resize protection, stuck-click release fix, floating-over-fullscreen bar input fix for Citrix/wfica, smart cursor-relative placement for undocked/child floating panels like OBS, and focus refresh on fullscreen/floating transitions) and disables `suppress-maximize-events` in `windowrules.lua` (with backup).
 4. Runs `strawhat setup --apply`, reloads the compositor, and restarts the daemon.
 
-Options: `--mode floating|tiling`, `--compositor NAME`, `--ocr-all` (adds `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Override the GitHub repo via `STRAWHAT_REPO` (default: `ExRyuske/strawhat`).
+Options: `--mode floating|tiling`, `--ocr-all` (adds `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Override the GitHub repo via `STRAWHAT_REPO` (default: `ExRyuske/strawhat`).
 
 Uninstall (restores config backups):
 
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 - **Zero extra UI dependencies**: pure-Rust core using **`tiny-skia`** + **`fontdue`** with no GTK, Qt, Slint, `libfontconfig`, `libwayland-client`, `libxkbcommon`, GPU drivers, or `libonnxruntime`.
 - **Unified `tiny-skia` rendering**: all overlays (**Overview**, **Dock**, **Window Switcher**, **Settings**, **Screenshot** annotations) render directly to Wayland SHM buffers over `wlr-layer-shell` with zero GPU overhead. All surfaces follow system theme and accent colors (`GTK4`/`GTK3` CSS including Noctalia/Matugen/Pywal `@import`s, KDE `kdeglobals`, and GNOME `gsettings`) with **EN / RU / Auto** i18n.
 - **Zero idle overhead**: when overlays are closed and the dock is auto-hidden, overlay surfaces are destroyed and the event loop sleeps indefinitely in `poll()`. Heavy models (`PP-OCRv5`) and video wallpapers run in isolated worker processes so daemon RAM stays lean.
-- **Standard Wayland protocols**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (fallback: `zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (fallback: `zwlr_data_control_v1` and `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
+- **Modern Wayland protocols**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1`, `ext_foreign_toplevel_list_v1`, `ext_data_control_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
 
 ## Features
 
@@ -74,15 +74,15 @@ strawhat switcher [next|prev] [--hold] [--same-app]  Switch windows (Alt+Tab or 
 strawhat app-switcher [next|prev] [--hold]           Switch windows of the active app
 strawhat search <query> / close                      Search or close active overlay
 strawhat window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
-strawhat zoom <in|out|reset>                         Zoom toward cursor (native or fallback)
+strawhat zoom <in|out|reset>                         Zoom toward cursor
 strawhat screenshot [region|ocr|full]                Capture/draw/OCR -> clipboard + folder
 strawhat ocr-full / ocr-install [default|all|...]    Full-screen OCR / install PP-OCRv5 models
 strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine via linux-wallpaperengine
-strawhat setup [--apply] [--compositor] [--mode floating|tiling]
+strawhat setup [--apply] [--mode floating|tiling]
 strawhat status / quit / -V, --version
 ```
 
-Supported `--compositor` targets: `auto`, `hyprland-lua`, `hyprland-conf` (Hyprland-focused core; `CompositorBackend` trait stays clean for adding other compositors later).
+Targets modern **Hyprland Lua** (`~/.config/hypr/config/strawhat.lua`, `eval hl.*` IPC) and modern upstream Wayland protocols.
 
 ## Configuration (`~/.config/strawhat/config.json`)
 

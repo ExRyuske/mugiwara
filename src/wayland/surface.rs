@@ -52,19 +52,6 @@ pub(super) struct ExtCapJob {
     pub(super) stopped: bool,
 }
 
-pub(super) struct WlrCapJob {
-    pub(super) frame: zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) stride: u32,
-    pub(super) format: Option<wl_shm::Format>,
-    pub(super) y_invert: bool,
-    pub(super) buffer_done: bool,
-    pub(super) shm_buf: Option<ShmBuffer>,
-    pub(super) ready: bool,
-    pub(super) failed: bool,
-}
-
 pub(super) struct LayerSurfaceBuf {
     pub(super) surface: wl_surface::WlSurface,
     pub(super) layer: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
@@ -229,13 +216,6 @@ impl LayerSurfaceBuf {
     }
 }
 
-pub(super) struct MagnifierState {
-    pub(super) frozen: Pixmap,
-    pub(super) factor: f64,
-    pub(super) pointer_x: f32,
-    pub(super) pointer_y: f32,
-}
-
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ActiveMode {
     None,
@@ -243,12 +223,6 @@ pub(super) enum ActiveMode {
     Switcher(SwitcherState),
     Settings(SettingsState),
     Screenshot(ScreenshotState),
-    Magnifier(MagnifierState),
-}
-
-pub(super) struct PendingClipSource {
-    pub(super) ext: Option<ext_data_control_source_v1::ExtDataControlSourceV1>,
-    pub(super) wlr: Option<zwlr_data_control_source_v1::ZwlrDataControlSourceV1>,
 }
 
 pub(super) struct WindowSnapshot {

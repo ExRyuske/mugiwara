@@ -821,7 +821,6 @@ mod tests {
             title: app_id.into(),
             app_id: app_id.into(),
             workspace_id: "1".into(),
-            workspace_name: "1".into(),
             monitor: "Virtual-1".into(),
             x: 0,
             y: 0,
@@ -831,7 +830,6 @@ mod tests {
             focused,
             minimized,
             fullscreen: false,
-            pid: 0,
         }
     }
 

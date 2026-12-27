@@ -57,14 +57,6 @@ impl ClipboardData {
     }
 }
 
-pub fn fallback_wl_copy(bytes: &[u8]) -> Result<(), String> {
-    fallback_wl_copy_mime("image/png", bytes)
-}
-
-pub fn fallback_wl_copy_text(text: &str) -> Result<(), String> {
-    fallback_wl_copy_mime("text/plain;charset=utf-8", text.as_bytes())
-}
-
 pub fn read_clipboard_text() -> Option<String> {
     use std::io::Read;
     use std::time::{Duration, Instant};
@@ -118,24 +110,4 @@ pub fn read_clipboard_text() -> Option<String> {
         }
     }
     None
-}
-
-fn fallback_wl_copy_mime(mime: &str, bytes: &[u8]) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", mime])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("wl-copy fallback failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let owned = bytes.to_vec();
-        thread::spawn(move || {
-            let _ = stdin.write_all(&owned);
-            let _ = stdin.flush();
-            drop(stdin);
-            let _ = child.wait();
-        });
-    }
-    Ok(())
 }

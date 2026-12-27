@@ -1,7 +1,7 @@
 use crate::config::home_dir;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -40,6 +40,7 @@ pub struct WpeItem {
 
 #[derive(Debug, Clone, Default)]
 pub struct SteamWpeState {
+    pub has_wallpaperconfig: bool,
     pub selected_bg: Option<String>,
     pub monitors: BTreeMap<String, String>,
     pub fps: Option<u32>,
@@ -326,14 +327,8 @@ pub fn lwe_log_path() -> PathBuf {
 }
 
 pub fn steam_wpe_config_path() -> Option<PathBuf> {
-    let install = find_steam_wpe_install_dir()?;
-    for rel in ["config.json", "distribution/config.json"] {
-        let cfg = install.join(rel);
-        if cfg.is_file() {
-            return Some(cfg);
-        }
-    }
-    None
+    let cfg = find_steam_wpe_install_dir()?.join("config.json");
+    cfg.is_file().then_some(cfg)
 }
 
 pub fn launch_steam_wpe_ui() -> Result<(), String> {
@@ -481,26 +476,231 @@ pub fn map_proton_path_to_linux(raw: &str, install_dir: &Path) -> Option<String>
     Some(norm)
 }
 
+fn is_win_device_path(key: &str) -> bool {
+    key.starts_with("//?/")
+        || key.starts_with(r"\\?\")
+        || key.starts_with(r"\\.\")
+        || key.starts_with("//./")
+}
+
+fn parse_monitor_index(key: &str) -> Option<i64> {
+    let lower = key.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("monitor")?;
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        rest.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
+
+fn is_monitor_key(key: &str) -> bool {
+    is_win_device_path(key) || parse_monitor_index(key).is_some()
+}
+
+fn is_internal_we_prop_key(k: &str) -> bool {
+    matches!(
+        k.trim().to_ascii_lowercase().as_str(),
+        "alignment"
+            | "rate"
+            | "playbackrate"
+            | "volume"
+            | "mute"
+            | "audiomute"
+            | "audiooutput"
+            | "brightness"
+            | "contrast"
+            | "saturation"
+            | "hue"
+            | "position"
+            | "videohardwareacceleration"
+            | "videoloopmode"
+            | "mirror"
+            | "fps"
+            | "showcoloroptions"
+            | "properties"
+            | "userproperties"
+    )
+}
+
+fn extract_selected_entry_path(entry: &Value) -> Option<&str> {
+    if let Some(s) = entry
+        .get("file")
+        .and_then(Value::as_str)
+        .or_else(|| entry.as_str())
+    {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    if let Some(items) = entry
+        .get("playlist")
+        .and_then(|p| p.get("items"))
+        .and_then(Value::as_array)
+    {
+        for it in items {
+            if let Some(s) = it.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn selectedwallpapers_has_entry(wc: Option<&Value>) -> bool {
+    wc.and_then(|w| w.get("selectedwallpapers"))
+        .and_then(Value::as_object)
+        .map(|sel| {
+            sel.values()
+                .any(|v| extract_selected_entry_path(v).is_some())
+        })
+        .unwrap_or(false)
+}
+
+fn profile_has_selected_wallpapers(obj: &serde_json::Map<String, Value>) -> bool {
+    selectedwallpapers_has_entry(obj.get("wallpaperconfig"))
+        || selectedwallpapers_has_entry(obj.get("wallpaperconfigvdesktop"))
+}
+
+fn normalize_wpe_volume(vol_raw: f64) -> u32 {
+    if vol_raw > 0.0 && vol_raw <= 1.0 {
+        (vol_raw * 100.0).round() as u32
+    } else {
+        vol_raw.round().clamp(0.0, 100.0) as u32
+    }
+}
+
+fn collect_wpe_props(
+    props_obj: &serde_json::Map<String, Value>,
+    bg_id: &str,
+    state: &mut SteamWpeState,
+) {
+    let is_selected = state.selected_bg.as_deref() == Some(bg_id);
+    let mut to_insert: Vec<(String, String)> = Vec::new();
+    for (k, v) in props_obj {
+        if k == "properties" || k == "userproperties" {
+            if let Some(sub) = v.as_object() {
+                collect_wpe_props(sub, bg_id, state);
+            }
+            continue;
+        }
+        if is_monitor_key(k) {
+            if let Some(sub) = v.as_object() {
+                collect_wpe_props(sub, bg_id, state);
+            }
+            continue;
+        }
+        if is_internal_we_prop_key(k) {
+            if is_selected {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "alignment" if state.scaling.is_none() => {
+                        if let Some(s) = v.as_str() {
+                            state.scaling = Some(normalize_wpe_scaling(s).to_string());
+                        }
+                    }
+                    "mute" | "audiomute" if state.silent.is_none() => {
+                        if let Some(b) = v.as_bool() {
+                            state.silent = Some(b);
+                        }
+                    }
+                    "volume" if state.volume.is_none() => {
+                        if let Some(num) = v.as_f64() {
+                            let pct = normalize_wpe_volume(num);
+                            state.volume = Some(pct);
+                            if state.silent.is_none() {
+                                state.silent = Some(pct == 0);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        let s = value_to_compact_string(v);
+        if !s.is_empty() {
+            to_insert.push((k.clone(), s));
+        }
+    }
+    if !to_insert.is_empty() {
+        let entry = state.properties.entry(bg_id.to_string()).or_default();
+        for (k, v) in to_insert {
+            entry.insert(k, v);
+        }
+    }
+}
+
+fn parse_props_section(section: Option<&Value>, install_dir: &Path, state: &mut SteamWpeState) {
+    let Some(map) = section.and_then(Value::as_object) else {
+        return;
+    };
+    for (outer_key, outer_val) in map {
+        let Some(outer_obj) = outer_val.as_object() else {
+            continue;
+        };
+        if is_monitor_key(outer_key) {
+            for (proj_path, proj_val) in outer_obj {
+                if let Some(proj_obj) = proj_val.as_object() {
+                    if let Some(bg_id) = map_proton_path_to_linux(proj_path, install_dir) {
+                        collect_wpe_props(proj_obj, &bg_id, state);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(bg_id) = map_proton_path_to_linux(outer_key, install_dir) {
+            collect_wpe_props(outer_obj, &bg_id, state);
+        }
+    }
+}
+
 pub fn parse_steam_wpe_config(config_path: &Path, install_dir: &Path) -> Option<SteamWpeState> {
     let raw = fs::read_to_string(config_path).ok()?;
-    let root: Value = serde_json::from_str(&raw).ok()?;
+    parse_steam_wpe_config_str(&raw, install_dir)
+}
+
+pub fn parse_steam_wpe_config_str(raw: &str, install_dir: &Path) -> Option<SteamWpeState> {
+    let root: Value = serde_json::from_str(raw).ok()?;
     let obj = root.as_object()?;
-    let profile = obj.iter().find_map(|(k, v)| {
-        if k.starts_with('?') {
-            None
-        } else if v
-            .as_object()
-            .map(|o| o.contains_key("general") || o.contains_key("version"))
-            .unwrap_or(false)
-        {
-            v.as_object()
-        } else {
-            None
-        }
-    })?;
+    let candidates: Vec<(&str, &serde_json::Map<String, Value>)> = obj
+        .iter()
+        .filter_map(|(k, v)| {
+            if k.starts_with('?') {
+                return None;
+            }
+            let o = v.as_object()?;
+            if o.contains_key("general")
+                || o.contains_key("wallpaperconfig")
+                || o.contains_key("wproperties")
+                || o.contains_key("version")
+            {
+                Some((k.as_str(), o))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let profile = candidates
+        .iter()
+        .find(|(k, o)| *k == "steamuser" && profile_has_selected_wallpapers(o))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|(_, o)| profile_has_selected_wallpapers(o))
+        })
+        .or_else(|| candidates.iter().find(|(k, _)| *k == "steamuser"))
+        .or_else(|| candidates.first())?
+        .1;
 
     let mut state = SteamWpeState::default();
-    if let Some(general) = profile.get("general").and_then(Value::as_object) {
+    let mut mon_locations: HashMap<String, (i64, i64)> = HashMap::new();
+    let general = profile.get("general").and_then(Value::as_object);
+    let mut vdesktop_enabled = false;
+
+    if let Some(general) = general {
         if let Some(user) = general.get("user").and_then(Value::as_object) {
             if let Some(fps) = user.get("fps").and_then(Value::as_u64) {
                 state.fps = Some((fps as u32).clamp(1, 120));
@@ -510,11 +710,7 @@ pub fn parse_steam_wpe_config(config_path: &Path, install_dir: &Path) -> Option<
                 .or_else(|| user.get("mastervolume"))
                 .and_then(Value::as_f64)
             {
-                let pct = if vol_raw > 0.0 && vol_raw <= 1.0 {
-                    (vol_raw * 100.0).round() as u32
-                } else {
-                    vol_raw.round().clamp(0.0, 100.0) as u32
-                };
+                let pct = normalize_wpe_volume(vol_raw);
                 state.volume = Some(pct);
                 if state.silent.is_none() {
                     state.silent = Some(pct == 0);
@@ -548,83 +744,85 @@ pub fn parse_steam_wpe_config(config_path: &Path, install_dir: &Path) -> Option<
             {
                 state.scaling = Some(normalize_wpe_scaling(sc).to_string());
             }
-        }
-        if let Some(sel) = general
-            .get("wallpaperconfig")
-            .and_then(|w| w.get("selectedwallpapers"))
-            .and_then(Value::as_object)
-        {
-            for (mon_key, entry) in sel {
-                let file_str = entry
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .or_else(|| entry.as_str());
-                if state.scaling.is_none() {
-                    if let Some(align) = entry.get("alignment").and_then(Value::as_str) {
-                        state.scaling = Some(normalize_wpe_scaling(align).to_string());
-                    }
+            vdesktop_enabled = user
+                .get("vdesktopenabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(mmap) = user.get("monitormap").and_then(Value::as_object) {
+                for (mk, mv) in mmap {
+                    let loc = mv
+                        .get("location")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(i64::MAX);
+                    let ts = mv.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+                    mon_locations.insert(mk.to_ascii_lowercase(), (loc, ts));
                 }
-                if let Some(raw_path) = file_str {
-                    if let Some(mapped) = map_proton_path_to_linux(raw_path, install_dir) {
-                        if state.selected_bg.is_none() {
-                            state.selected_bg = Some(mapped.clone());
+            }
+        }
+    }
+
+    // Wallpaper Engine v2.x (version 6) stores `wallpaperconfig` directly under the profile.
+    let primary_wc = profile.get("wallpaperconfig");
+    let vdesktop_wc = profile.get("wallpaperconfigvdesktop");
+    if primary_wc.is_some() || vdesktop_wc.is_some() {
+        state.has_wallpaperconfig = true;
+    }
+    let chosen_wc = primary_wc
+        .filter(|&w| selectedwallpapers_has_entry(Some(w)))
+        .or_else(|| {
+            if vdesktop_enabled || vdesktop_wc.is_some() {
+                vdesktop_wc.filter(|&w| selectedwallpapers_has_entry(Some(w)))
+            } else {
+                None
+            }
+        });
+
+    if let Some(sel) = chosen_wc
+        .and_then(|w| w.get("selectedwallpapers"))
+        .and_then(Value::as_object)
+    {
+        let mut entries: Vec<((i64, i64, &str), &str, &Value)> = sel
+            .iter()
+            .map(|(mk, mv)| {
+                let (loc, ts) = if let Some(idx) = parse_monitor_index(mk) {
+                    (idx, 0)
+                } else if let Some(&(l, t)) = mon_locations.get(&mk.to_ascii_lowercase()) {
+                    (l, t)
+                } else {
+                    (i64::MAX, 0)
+                };
+                ((loc, -ts, mk.as_str()), mk.as_str(), mv)
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (seq_idx, ((loc, _, _), mon_key, entry)) in entries.into_iter().enumerate() {
+            if state.scaling.is_none() {
+                if let Some(align) = entry.get("alignment").and_then(Value::as_str) {
+                    state.scaling = Some(normalize_wpe_scaling(align).to_string());
+                }
+            }
+            if let Some(raw_path) = extract_selected_entry_path(entry) {
+                if let Some(mapped) = map_proton_path_to_linux(raw_path, install_dir) {
+                    let norm_key = if is_win_device_path(mon_key) {
+                        if loc != i64::MAX && loc >= 0 {
+                            format!("Monitor{loc}")
+                        } else {
+                            format!("Monitor{seq_idx}")
                         }
-                        state.monitors.insert(mon_key.clone(), mapped);
+                    } else {
+                        mon_key.to_string()
+                    };
+                    if state.selected_bg.is_none() {
+                        state.selected_bg = Some(mapped.clone());
                     }
-                }
-            }
-        }
-        if state.selected_bg.is_none() {
-            if let Some(raw_sel) = general
-                .get("browser")
-                .and_then(|b| b.get("selected"))
-                .and_then(Value::as_str)
-            {
-                state.selected_bg = map_proton_path_to_linux(raw_sel, install_dir);
-            }
-        }
-    }
-
-    if let Some(projects) = profile.get("projects").and_then(Value::as_object) {
-        for (proj_path, proj_val) in projects {
-            let Some(bg_id) = map_proton_path_to_linux(proj_path, install_dir) else {
-                continue;
-            };
-            if let Some(props) = proj_val.get("properties").and_then(Value::as_object) {
-                let entry = state.properties.entry(bg_id).or_default();
-                for (k, v) in props {
-                    let s = value_to_compact_string(v);
-                    if !s.is_empty() {
-                        entry.insert(k.clone(), s);
-                    }
+                    state.monitors.insert(norm_key, mapped);
                 }
             }
         }
     }
 
-    if let Some(wprops) = profile.get("wproperties").and_then(Value::as_object) {
-        for (proj_path, proj_val) in wprops {
-            let Some(bg_id) = map_proton_path_to_linux(proj_path, install_dir) else {
-                continue;
-            };
-            let props_obj = proj_val
-                .get("properties")
-                .and_then(Value::as_object)
-                .or_else(|| proj_val.as_object());
-            if let Some(props) = props_obj {
-                let entry = state.properties.entry(bg_id).or_default();
-                for (k, v) in props {
-                    if k == "properties" {
-                        continue;
-                    }
-                    let s = value_to_compact_string(v);
-                    if !s.is_empty() {
-                        entry.insert(k.clone(), s);
-                    }
-                }
-            }
-        }
-    }
+    parse_props_section(profile.get("wproperties"), install_dir, &mut state);
     state.properties.retain(|_, m| !m.is_empty());
 
     Some(state)
@@ -918,6 +1116,320 @@ pub fn is_installed() -> bool {
     find_in_path("linux-wallpaperengine").is_some()
 }
 
+pub fn find_lwe_libcef_path() -> Option<PathBuf> {
+    if let Some(bin) = find_in_path("linux-wallpaperengine") {
+        let canon = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
+        if let Some(parent) = canon.parent() {
+            let cand = parent.join("libcef.so");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        // AUR packages install a small wrapper script in /usr/bin that cds into /opt/linux-wallpaperengine
+        if let Ok(meta) = fs::metadata(&canon) {
+            if meta.len() < 8192 {
+                if let Ok(script) = fs::read_to_string(&canon) {
+                    for line in script.lines() {
+                        for seg in line.split(';') {
+                            let trimmed = seg.trim();
+                            if let Some(rest) = trimmed.strip_prefix("cd ") {
+                                let dir = rest.trim().trim_matches('"').trim_matches('\'');
+                                let cand = Path::new(dir).join("libcef.so");
+                                if cand.is_file() {
+                                    return Some(cand);
+                                }
+                            }
+                        }
+                        for raw_tok in line.split_whitespace() {
+                            let tok =
+                                raw_tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '(' | ')'));
+                            if tok.starts_with('/') && tok.contains("linux-wallpaperengine") {
+                                let p = Path::new(tok);
+                                let cand_dir = if p.is_dir() {
+                                    p
+                                } else {
+                                    p.parent().unwrap_or(p)
+                                };
+                                let cand = cand_dir.join("libcef.so");
+                                if cand.is_file() {
+                                    return Some(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let home = home_dir();
+    for dir in [
+        PathBuf::from("/opt/linux-wallpaperengine"),
+        PathBuf::from("/usr/lib/linux-wallpaperengine"),
+        PathBuf::from("/usr/local/lib/linux-wallpaperengine"),
+        home.join(".local/lib/linux-wallpaperengine"),
+        home.join(".local/share/linux-wallpaperengine"),
+    ] {
+        let cand = dir.join("libcef.so");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn build_ld_preload_value(existing: Option<&str>, libcef: &Path) -> String {
+    let lib_str = libcef.to_string_lossy();
+    let mut parts: Vec<String> = vec![lib_str.to_string()];
+    if let Some(ex) = existing {
+        for part in ex.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            if part != lib_str.as_ref() && !parts.iter().any(|p| p == part) {
+                parts.push(part.to_string());
+            }
+        }
+    }
+    parts.join(":")
+}
+
+pub fn is_web_wallpaper(bg_or_path: &str) -> bool {
+    let Some(item) = find_item(bg_or_path) else {
+        return false;
+    };
+    if item.kind.eq_ignore_ascii_case("web") {
+        return true;
+    }
+    item.file_path
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"))
+        .unwrap_or(false)
+}
+
+fn plan_uses_web(bg: &str, monitors: &[String], monitor_bgs: &BTreeMap<String, String>) -> bool {
+    if is_web_wallpaper(bg) {
+        return true;
+    }
+    for (idx, mon) in monitors.iter().enumerate() {
+        if !mon.is_empty() {
+            let mon_bg = bg_for_monitor(bg, mon, idx, monitor_bgs);
+            if mon_bg != bg && is_web_wallpaper(mon_bg) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hex_rgba_to_float_str(hex8: &str) -> String {
+    let val = u32::from_str_radix(hex8, 16).unwrap_or(0);
+    let r = ((val >> 24) & 0xFF) as f64 / 255.0;
+    let g = ((val >> 16) & 0xFF) as f64 / 255.0;
+    let b = ((val >> 8) & 0xFF) as f64 / 255.0;
+    let a = (val & 0xFF) as f64 / 255.0;
+    format!("{r:.4} {g:.4} {b:.4} {a:.4}")
+}
+
+pub fn sanitize_css_hex_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let suffix = trimmed.strip_prefix('#')?;
+    let all_hex = suffix.bytes().all(|b| b.is_ascii_hexdigit());
+    if all_hex {
+        match suffix.len() {
+            6 => return None,
+            8 => {
+                let val = u32::from_str_radix(suffix, 16).ok()?;
+                return if val <= 0x7FFF_FFFF {
+                    None
+                } else {
+                    Some(hex_rgba_to_float_str(suffix))
+                };
+            }
+            3 => {
+                if matches!(suffix.as_bytes()[0], b'0'..=b'7') {
+                    return None;
+                }
+                let b = suffix.as_bytes();
+                let r = b[0] as char;
+                let g = b[1] as char;
+                let bl = b[2] as char;
+                return Some(format!("#{r}{r}{g}{g}{bl}{bl}"));
+            }
+            4 => {
+                if matches!(suffix.as_bytes()[0], b'0'..=b'7') {
+                    return None;
+                }
+                let b = suffix.as_bytes();
+                let r = b[0] as char;
+                let g = b[1] as char;
+                let bl = b[2] as char;
+                let a = b[3] as char;
+                let expanded = format!("{r}{r}{g}{g}{bl}{bl}{a}{a}");
+                return Some(hex_rgba_to_float_str(&expanded));
+            }
+            _ => {}
+        }
+    }
+    let mut fixed: String = suffix
+        .chars()
+        .map(|c| if c.is_ascii_hexdigit() { c } else { '0' })
+        .collect();
+    if fixed.len() <= 6 {
+        while fixed.len() < 6 {
+            fixed.push('0');
+        }
+        Some(format!("#{fixed}"))
+    } else {
+        if fixed.len() == 7 {
+            fixed.push('0');
+        } else {
+            fixed.truncate(8);
+        }
+        let val = u32::from_str_radix(&fixed, 16).unwrap_or(0);
+        if val <= 0x7FFF_FFFF {
+            Some(format!("#{fixed}"))
+        } else {
+            Some(hex_rgba_to_float_str(&fixed))
+        }
+    }
+}
+
+fn mirror_dir_hardlink(
+    src: &Path,
+    dst: &Path,
+    skip_root_project_json: bool,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if skip_root_project_json && name == "project.json" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        let src_meta = fs::metadata(&src_path)?;
+        if src_meta.is_dir() {
+            if let Ok(dst_sym) = fs::symlink_metadata(&dst_path) {
+                if dst_sym.file_type().is_symlink() || dst_sym.is_file() {
+                    fs::remove_file(&dst_path)?;
+                }
+            }
+            mirror_dir_hardlink(&src_path, &dst_path, false)?;
+        } else if src_meta.is_file() {
+            let already_synced = fs::symlink_metadata(&dst_path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .map(|dst_meta| {
+                    (dst_meta.ino() == src_meta.ino() && dst_meta.dev() == src_meta.dev())
+                        || (dst_meta.len() == src_meta.len()
+                            && dst_meta.modified().ok() == src_meta.modified().ok())
+                })
+                .unwrap_or(false);
+            if already_synced {
+                continue;
+            }
+            if let Ok(dst_sym) = fs::symlink_metadata(&dst_path) {
+                if dst_sym.file_type().is_symlink() || !dst_sym.is_dir() {
+                    let _ = fs::remove_file(&dst_path);
+                } else {
+                    let _ = fs::remove_dir_all(&dst_path);
+                }
+            }
+            if fs::hard_link(&src_path, &dst_path).is_err() {
+                fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn prepare_lwe_target_dir(dir: &Path) -> PathBuf {
+    let proj_path = dir.join("project.json");
+    let Ok(raw) = fs::read_to_string(&proj_path) else {
+        return dir.to_path_buf();
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return dir.to_path_buf();
+    };
+    let mut changed = false;
+    if let Some(props) = root
+        .get_mut("general")
+        .and_then(|g| g.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        for val in props.values_mut() {
+            let Some(obj) = val.as_object_mut() else {
+                continue;
+            };
+            let is_color = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .map(|t| t.eq_ignore_ascii_case("color"))
+                .unwrap_or(false);
+            if !is_color {
+                continue;
+            }
+            if let Some(color_str) = obj.get("value").and_then(Value::as_str) {
+                if let Some(fixed) = sanitize_css_hex_color(color_str) {
+                    obj.insert("value".to_string(), Value::String(fixed));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return dir.to_path_buf();
+    }
+    let Some(dir_name) = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return dir.to_path_buf();
+    };
+    let cache_base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"));
+    let shadow = cache_base
+        .join("strawhat")
+        .join("wpe_patched")
+        .join(dir_name);
+    if mirror_dir_hardlink(dir, &shadow, true).is_err() {
+        return dir.to_path_buf();
+    }
+    let Ok(serialized) = serde_json::to_vec_pretty(&root) else {
+        return dir.to_path_buf();
+    };
+    if fs::write(shadow.join("project.json"), serialized).is_err() {
+        return dir.to_path_buf();
+    }
+    shadow
+}
+
+fn resolve_lwe_target(bg: &str) -> String {
+    find_item(bg)
+        .map(|it| {
+            prepare_lwe_target_dir(&it.dir)
+                .to_string_lossy()
+                .to_string()
+        })
+        .unwrap_or_else(|| bg.to_string())
+}
+
+fn has_explicit_gpu_flag(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        let t = arg.trim();
+        t == "--disable-gpu"
+            || t == "--enable-gpu"
+            || t == "--use-gl"
+            || t.starts_with("--use-gl=")
+            || t == "--use-angle"
+            || t.starts_with("--use-angle=")
+    })
+}
+
 pub fn hd_cache_path(id: &str) -> PathBuf {
     let cache_base = env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
@@ -1130,14 +1642,12 @@ pub fn build_lwe_args(
         args.push("--no-fullscreen-pause".to_string());
     }
     for (k, v) in props {
-        if !k.trim().is_empty() {
+        if !k.trim().is_empty() && !is_internal_we_prop_key(k) {
             args.push("--set-property".to_string());
             args.push(format!("{k}={v}"));
         }
     }
-    let target = find_item(bg)
-        .map(|it| it.dir.to_string_lossy().to_string())
-        .unwrap_or_else(|| bg.to_string());
+    let target = resolve_lwe_target(bg);
     if monitors.is_empty() {
         args.push("--bg".to_string());
         args.push(target);
@@ -1150,9 +1660,7 @@ pub fn build_lwe_args(
                 let mon_target = if mon_bg == bg {
                     target.clone()
                 } else {
-                    find_item(mon_bg)
-                        .map(|it| it.dir.to_string_lossy().to_string())
-                        .unwrap_or_else(|| mon_bg.to_string())
+                    resolve_lwe_target(mon_bg)
                 };
                 args.push("--screen-root".to_string());
                 args.push(mon.clone());
@@ -1162,6 +1670,11 @@ pub fn build_lwe_args(
                 args.push(norm_scaling.to_string());
             }
         }
+    }
+    if plan_uses_web(bg, monitors, monitor_bgs) && !has_explicit_gpu_flag(extra_args) {
+        args.push("--disable-gpu".to_string());
+        args.push("--disable-gpu-compositing".to_string());
+        args.push("--disable-software-rasterizer".to_string());
     }
     for arg in extra_args {
         if !arg.trim().is_empty() {
@@ -1219,6 +1732,12 @@ pub fn apply_wallpaper_plan(
     cmd.args(&args)
         .env("XDG_SESSION_TYPE", "wayland")
         .stdin(Stdio::null());
+    if plan_uses_web(bg, monitors, monitor_bgs) {
+        if let Some(libcef) = find_lwe_libcef_path() {
+            let preload = build_ld_preload_value(env::var("LD_PRELOAD").ok().as_deref(), &libcef);
+            cmd.env("LD_PRELOAD", preload);
+        }
+    }
     if let Some(wd) = detect_wayland_display() {
         cmd.env("WAYLAND_DISPLAY", wd);
     }
@@ -1480,8 +1999,9 @@ mod tests {
         fs::write(
             &tmp,
             r#"{
-                "?installdirectory": "C:/Program Files (x86)/Steam/steamapps/common/wallpaper_engine",
-                "proxmox": {
+                "?installdirectory": "S:/steamapps/common/wallpaper_engine",
+                "steamuser": {
+                    "version": 6,
                     "general": {
                         "user": {
                             "fps": 60,
@@ -1490,20 +2010,19 @@ mod tests {
                             "audiomute": false,
                             "playbackfullscreen": "run",
                             "alignment": "contain"
-                        },
-                        "wallpaperconfig": {
-                            "selectedwallpapers": {
-                                "Monitor0": { "file": "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/2918273645/project.json" },
-                                "Monitor1": { "file": "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/111222333/project.json" }
-                            }
                         }
                     },
-                    "projects": {
-                        "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/2918273645/project.json": {
-                            "properties": { "rain": true, "speed": 2.0 }
+                    "wallpaperconfig": {
+                        "selectedwallpapers": {
+                            "Monitor0": { "file": "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/2918273645/project.json" },
+                            "Monitor1": { "file": "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/111222333/project.json" }
                         }
                     },
                     "wproperties": {
+                        "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/2918273645/project.json": {
+                            "rain": true,
+                            "speed": 2.0
+                        },
                         "Z:/home/u/.local/share/Steam/steamapps/workshop/content/431960/111222333/project.json": {
                             "theme": "dark"
                         }
@@ -1553,5 +2072,284 @@ mod tests {
             Some(proj_dir.to_string_lossy().to_string())
         );
         let _ = fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn parses_wpe_v6_top_level_wallpaperconfig_monitormap_and_nested_wproperties() {
+        let install = PathBuf::from("/home/u/.local/share/Steam/steamapps/common/wallpaper_engine");
+        let raw_v6 = r#"{
+            "?installdirectory": "S:/steamapps/common/wallpaper_engine",
+            "admin": {
+                "version": 6,
+                "general": { "user": { "fps": 10 } }
+            },
+            "steamuser": {
+                "version": 6,
+                "general": {
+                    "user": {
+                        "fps": 30,
+                        "monitormap": {
+                            "//?/DISPLAY#Default_Monitor#0000&0000#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}": {
+                                "location": 0,
+                                "timestamp": 1798322014
+                            },
+                            "//?/DISPLAY#Second_Monitor#0000&0000#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}": {
+                                "location": 1,
+                                "timestamp": 1798322010
+                            }
+                        }
+                    }
+                },
+                "wallpaperconfig": {
+                    "layout": 0,
+                    "selectedwallpapers": {
+                        "//?/DISPLAY#Second_Monitor#0000&0000#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}": {
+                            "file": "S:/steamapps/workshop/content/431960/222222222/project.json"
+                        },
+                        "//?/DISPLAY#Default_Monitor#0000&0000#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}": {
+                            "file": "S:/steamapps/workshop/content/431960/3235505289/project.json"
+                        }
+                    }
+                },
+                "wproperties": {
+                    "S:/steamapps/workshop/content/431960/3235505289/project.json": {
+                        "Monitor0": {
+                            "alignment": "contain",
+                            "volume": 25,
+                            "rate": 120,
+                            "spin": true
+                        }
+                    }
+                }
+            }
+        }"#;
+        let st = parse_steam_wpe_config_str(raw_v6, &install).unwrap();
+        assert!(st.has_wallpaperconfig);
+        assert_eq!(st.selected_bg.as_deref(), Some("3235505289"));
+        assert_eq!(
+            st.monitors.get("Monitor0").map(String::as_str),
+            Some("3235505289")
+        );
+        assert_eq!(
+            st.monitors.get("Monitor1").map(String::as_str),
+            Some("222222222")
+        );
+        assert_eq!(st.fps, Some(30));
+        assert_eq!(st.scaling.as_deref(), Some("fit"));
+        assert_eq!(st.volume, Some(25));
+        assert_eq!(st.silent, Some(false));
+        let props = st.properties.get("3235505289").unwrap();
+        assert_eq!(props.get("spin").map(String::as_str), Some("true"));
+        assert!(!props.contains_key("alignment"));
+        assert!(!props.contains_key("volume"));
+        assert!(!props.contains_key("rate"));
+
+        // First-run config without wallpaperconfig leaves has_wallpaperconfig = false
+        let raw_empty = r#"{
+            "?installdirectory": "S:/steamapps/common/wallpaper_engine",
+            "steamuser": {
+                "version": 6,
+                "general": { "user": { "fps": 15 } }
+            }
+        }"#;
+        let st_empty = parse_steam_wpe_config_str(raw_empty, &install).unwrap();
+        assert!(!st_empty.has_wallpaperconfig);
+        assert_eq!(st_empty.selected_bg, None);
+        assert_eq!(st_empty.fps, Some(15));
+
+        // Internal keys are never emitted as --set-property
+        let mut mixed_props = BTreeMap::new();
+        mixed_props.insert("alignment".to_string(), "fill".to_string());
+        mixed_props.insert("volume".to_string(), "50".to_string());
+        mixed_props.insert("rate".to_string(), "100".to_string());
+        mixed_props.insert("spin".to_string(), "1".to_string());
+        let args = build_lwe_args(
+            "999999",
+            &[],
+            &BTreeMap::new(),
+            30,
+            50,
+            false,
+            "fill",
+            true,
+            &mixed_props,
+            &[],
+            None,
+        );
+        assert!(args.contains(&"spin=1".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("alignment=")));
+        assert!(!args.iter().any(|a| a.starts_with("volume=")));
+        assert!(!args.iter().any(|a| a.starts_with("rate=")));
+    }
+
+    #[test]
+    fn sanitizes_malformed_css_hex_colors_and_patches_shadow_dir() {
+        assert_eq!(sanitize_css_hex_color("#fff"), Some("#ffffff".to_string()));
+        assert_eq!(sanitize_css_hex_color("#777"), None);
+        assert_eq!(
+            sanitize_css_hex_color("#ffff"),
+            Some("1.0000 1.0000 1.0000 1.0000".to_string())
+        );
+        assert_eq!(
+            sanitize_css_hex_color("#ff8040ff"),
+            Some("1.0000 0.5020 0.2510 1.0000".to_string())
+        );
+        assert_eq!(sanitize_css_hex_color("#101318"), None);
+        assert_eq!(sanitize_css_hex_color("#12345678"), None);
+        assert_eq!(
+            sanitize_css_hex_color("#00000"),
+            Some("#000000".to_string())
+        );
+        assert_eq!(
+            sanitize_css_hex_color("#1234567"),
+            Some("#12345670".to_string())
+        );
+        assert_eq!(sanitize_css_hex_color("0.5 0.5 0.5"), None);
+
+        let dir = env::temp_dir().join(format!("strawhat-wpe-patch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let orig_json = r##"{
+            "title": "Broken Color",
+            "type": "web",
+            "file": "index.html",
+            "general": {
+                "properties": {
+                    "bad": { "type": "color", "value": "#00000" },
+                    "good": { "type": "color", "value": "#101318" }
+                }
+            }
+        }"##;
+        fs::write(dir.join("project.json"), orig_json).unwrap();
+        fs::write(dir.join("index.html"), "<html></html>").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/asset.js"), "console.log(1);").unwrap();
+
+        let patched = prepare_lwe_target_dir(&dir);
+        assert_ne!(patched, dir);
+        assert!(patched.join("index.html").is_file());
+        assert!(!patched.join("index.html").is_symlink());
+        assert!(patched.join("sub/asset.js").is_file());
+        assert!(!patched.join("sub/asset.js").is_symlink());
+        let patched_json: Value =
+            serde_json::from_str(&fs::read_to_string(patched.join("project.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            patched_json["general"]["properties"]["bad"]["value"],
+            "#000000"
+        );
+        assert_eq!(
+            patched_json["general"]["properties"]["good"]["value"],
+            "#101318"
+        );
+        // Original project.json stays untouched
+        assert_eq!(
+            fs::read_to_string(dir.join("project.json")).unwrap(),
+            orig_json
+        );
+
+        // Valid project.json returns original dir unchanged
+        let clean_dir = env::temp_dir().join(format!("strawhat-wpe-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&clean_dir);
+        fs::create_dir_all(&clean_dir).unwrap();
+        fs::write(
+            clean_dir.join("project.json"),
+            r##"{"title":"OK","type":"web","file":"index.html","general":{"properties":{"c":{"type":"color","value":"#101318"}}}}"##,
+        )
+        .unwrap();
+        assert_eq!(prepare_lwe_target_dir(&clean_dir), clean_dir);
+
+        let _ = fs::remove_dir_all(&patched);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&clean_dir);
+    }
+
+    #[test]
+    fn builds_ld_preload_and_web_gpu_flags() {
+        let lib = Path::new("/opt/linux-wallpaperengine/libcef.so");
+        assert_eq!(
+            build_ld_preload_value(None, lib),
+            "/opt/linux-wallpaperengine/libcef.so"
+        );
+        assert_eq!(
+            build_ld_preload_value(
+                Some("/usr/lib/foo.so:/opt/linux-wallpaperengine/libcef.so:/usr/lib/bar.so"),
+                lib
+            ),
+            "/opt/linux-wallpaperengine/libcef.so:/usr/lib/foo.so:/usr/lib/bar.so"
+        );
+
+        let web_dir = env::temp_dir().join(format!("strawhat-wpe-web-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&web_dir);
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::write(
+            web_dir.join("project.json"),
+            r#"{"title":"Web Test","type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+        fs::write(web_dir.join("index.html"), "<html></html>").unwrap();
+
+        let web_path = web_dir.to_string_lossy().to_string();
+        let web_args = build_lwe_args(
+            &web_path,
+            &[],
+            &BTreeMap::new(),
+            15,
+            50,
+            true,
+            "fill",
+            true,
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert!(web_args.contains(&"--disable-gpu".to_string()));
+        assert!(web_args.contains(&"--disable-gpu-compositing".to_string()));
+        assert!(web_args.contains(&"--disable-software-rasterizer".to_string()));
+
+        // Explicit user GPU override suppresses auto-added flags
+        let custom_args = build_lwe_args(
+            &web_path,
+            &[],
+            &BTreeMap::new(),
+            15,
+            50,
+            true,
+            "fill",
+            true,
+            &BTreeMap::new(),
+            &["--enable-gpu".to_string()],
+            None,
+        );
+        assert!(!custom_args.contains(&"--disable-gpu".to_string()));
+        assert!(custom_args.contains(&"--enable-gpu".to_string()));
+
+        // Non-web (video) wallpaper does NOT get GPU disable flags
+        let vid_dir = env::temp_dir().join(format!("strawhat-wpe-vid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&vid_dir);
+        fs::create_dir_all(&vid_dir).unwrap();
+        fs::write(
+            vid_dir.join("project.json"),
+            r#"{"title":"Vid Test","type":"video","file":"loop.mp4"}"#,
+        )
+        .unwrap();
+        fs::write(vid_dir.join("loop.mp4"), b"mp4").unwrap();
+        let vid_args = build_lwe_args(
+            &vid_dir.to_string_lossy(),
+            &[],
+            &BTreeMap::new(),
+            30,
+            50,
+            true,
+            "fill",
+            true,
+            &BTreeMap::new(),
+            &[],
+            None,
+        );
+        assert!(!vid_args.contains(&"--disable-gpu".to_string()));
+
+        let _ = fs::remove_dir_all(&web_dir);
+        let _ = fs::remove_dir_all(&vid_dir);
     }
 }

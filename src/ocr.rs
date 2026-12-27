@@ -2,7 +2,7 @@ use crate::config::ocr_models_dir;
 use crate::wayland::capture::encode_png_opaque;
 use pure_onnx_ocr::{OcrEngineBuilder, OcrResult};
 use std::fs;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -515,12 +515,6 @@ fn format_segments_reading_order(segments: &[OcrSegment]) -> String {
     out_lines.join("\n")
 }
 
-#[allow(dead_code)]
-pub fn format_ocr_results(results: &[OcrResult]) -> String {
-    let segs: Vec<OcrSegment> = results.iter().filter_map(OcrSegment::from_result).collect();
-    format_segments_reading_order(&segs)
-}
-
 fn run_neural_ocr(
     models_dir: &Path,
     available: &[String],
@@ -548,11 +542,14 @@ pub fn run_ocr_file(png_path: &Path, preferred_langs: &str) -> Result<String, St
         fs::read(png_path).map_err(|e| format!("failed to read {}: {e}", png_path.display()))?;
     let models_dir = ocr_models_dir();
     let available = installed_packs(&models_dir);
-    if !available.is_empty() {
-        return run_neural_ocr(&models_dir, &available, &raw_bytes, preferred_langs);
+    if available.is_empty() {
+        return Err(crate::i18n::tr(
+            "модели PP-OCRv5 не установлены. Запустите: strawhat ocr-install default",
+            "PP-OCRv5 models are not installed. Run: strawhat ocr-install default",
+        )
+        .to_string());
     }
-    let pm = decode_png_to_pixmap(&raw_bytes)?;
-    run_tesseract_ocr(&pm, preferred_langs)
+    run_neural_ocr(&models_dir, &available, &raw_bytes, preferred_langs)
 }
 
 pub fn run_ocr(pixmap: &Pixmap, preferred_langs: &str) -> Result<String, String> {
@@ -584,163 +581,6 @@ pub fn run_ocr(pixmap: &Pixmap, preferred_langs: &str) -> Result<String, String>
         return Err(format!("ocr-worker failed: {}", err.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-// ---------- Tesseract fallback (used only if PP-OCRv5 models are not installed) ----------
-
-pub fn preprocess_for_ocr(src: &Pixmap) -> Pixmap {
-    let data = src.data();
-    let px_count = (src.width() * src.height()).max(1) as f64;
-    let mut luma_sum = 0.0f64;
-    for px in data.as_chunks::<4>().0 {
-        luma_sum += 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64;
-    }
-    let invert = (luma_sum / px_count) < 128.0;
-
-    let mut norm = src.clone();
-    if invert {
-        for px in norm.data_mut().as_chunks_mut::<4>().0 {
-            px[0] = 255 - px[0];
-            px[1] = 255 - px[1];
-            px[2] = 255 - px[2];
-            px[3] = 255;
-        }
-    }
-
-    let upscale = if norm.width() < 1000 || norm.height() < 300 {
-        2u32
-    } else {
-        1u32
-    };
-    let scaled_w = (norm.width() * upscale).max(1);
-    let scaled_h = (norm.height() * upscale).max(1);
-    let pad = 16u32;
-
-    let Some(mut out) = Pixmap::new(scaled_w + pad * 2, scaled_h + pad * 2) else {
-        return norm;
-    };
-    out.fill(Color::WHITE);
-    let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
-        ..PixmapPaint::default()
-    };
-    out.draw_pixmap(
-        0,
-        0,
-        norm.as_ref(),
-        &paint,
-        Transform::from_scale(upscale as f32, upscale as f32)
-            .post_translate(pad as f32, pad as f32),
-        None,
-    );
-    out
-}
-
-pub fn pick_tesseract_langs(preferred: &str) -> Result<String, String> {
-    let out = Command::new("tesseract")
-        .arg("--list-langs")
-        .output()
-        .map_err(|_| {
-            crate::i18n::tr(
-                "ни PP-OCRv5 модели, ни tesseract не найдены. Запустите: strawhat ocr-install default",
-                "neither PP-OCRv5 models nor tesseract were found. Run: strawhat ocr-install default",
-            )
-            .to_string()
-        })?;
-    let listing = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let available: Vec<&str> = listing
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("List of available"))
-        .collect();
-
-    let trimmed = preferred.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        let mut chosen: Vec<&str> = Vec::new();
-        for pri in ["rus", "eng"] {
-            if available.contains(&pri) {
-                chosen.push(pri);
-            }
-        }
-        for lang in &available {
-            if *lang != "osd" && *lang != "equ" && !chosen.contains(lang) {
-                chosen.push(lang);
-            }
-        }
-        if !chosen.is_empty() {
-            return Ok(chosen.join("+"));
-        }
-    } else {
-        let matched: Vec<&str> = trimmed
-            .split(['+', ','])
-            .map(str::trim)
-            .filter(|req| !req.is_empty() && available.contains(req))
-            .collect();
-        if !matched.is_empty() {
-            return Ok(matched.join("+"));
-        }
-    }
-    if available.contains(&"rus") && available.contains(&"eng") {
-        return Ok("rus+eng".to_string());
-    }
-    if available.contains(&"rus") {
-        return Ok("rus".to_string());
-    }
-    if available.contains(&"eng") {
-        return Ok("eng".to_string());
-    }
-    available
-        .first()
-        .map(|s| (*s).to_string())
-        .ok_or_else(|| {
-            crate::i18n::tr(
-                "у tesseract не установлены языковые пакеты (или запустите `strawhat ocr-install default`)",
-                "tesseract has no language packs installed (or run `strawhat ocr-install default`)",
-            )
-            .to_string()
-        })
-}
-
-fn run_tesseract_ocr(pixmap: &Pixmap, preferred_langs: &str) -> Result<String, String> {
-    let langs = pick_tesseract_langs(preferred_langs)?;
-    let prep = preprocess_for_ocr(pixmap);
-    let png_bytes = encode_png_opaque(&prep)?;
-
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", &langs, "--psm", "6"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to launch tesseract: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&png_bytes)
-            .map_err(|e| format!("failed writing PNG to tesseract: {e}"))?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("tesseract wait failed: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("tesseract failed ({langs}): {}", err.trim()));
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let cleaned = raw
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    Ok(cleaned)
 }
 
 pub fn notify_ocr(text: &str) {
@@ -784,19 +624,6 @@ mod tests {
             text: text.to_string(),
             confidence,
         }
-    }
-
-    #[test]
-    fn preprocess_inverts_dark_mode_upscales_and_pads() {
-        let mut src = Pixmap::new(100, 40).unwrap();
-        src.fill(Color::from_rgba8(20, 20, 24, 255));
-        let out = preprocess_for_ocr(&src);
-        assert_eq!(out.width(), 232);
-        assert_eq!(out.height(), 112);
-        assert_eq!(&out.data()[0..4], &[255, 255, 255, 255]);
-        let ci =
-            ((out.height() as usize / 2) * out.width() as usize + out.width() as usize / 2) * 4;
-        assert!(out.data()[ci] > 200);
     }
 
     #[test]

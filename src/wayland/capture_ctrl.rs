@@ -24,33 +24,18 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) -> Result<&'static str, String> {
         self.ensure_data_devices(qh);
-        let fallback_slice = png_bytes.clone();
+        let (Some(mgr), Some(dev)) = (self.ext_data_mgr.clone(), self.ext_data_dev.clone()) else {
+            return Err("compositor does not support ext_data_control_v1".to_string());
+        };
         self.clipboard.store_png(png_bytes);
-
-        if let (Some(mgr), Some(dev)) = (self.ext_data_mgr.clone(), self.ext_data_dev.clone()) {
-            if let Some(old) = self.clip_source.ext.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            src.offer("image/png".to_string());
-            dev.set_selection(Some(&src));
-            self.clip_source.ext = Some(src);
-            return Ok("ext-data-control");
+        if let Some(old) = self.clip_source.take() {
+            old.destroy();
         }
-
-        if let (Some(mgr), Some(dev)) = (self.wlr_data_mgr.clone(), self.wlr_data_dev.clone()) {
-            if let Some(old) = self.clip_source.wlr.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            src.offer("image/png".to_string());
-            dev.set_selection(Some(&src));
-            self.clip_source.wlr = Some(src);
-            return Ok("wlr-data-control");
-        }
-
-        fallback_wl_copy(&fallback_slice)?;
-        Ok("wl-copy")
+        let src = mgr.create_data_source(qh, ());
+        src.offer("image/png".to_string());
+        dev.set_selection(Some(&src));
+        self.clip_source = Some(src);
+        Ok("ext-data-control")
     }
 
     pub(super) fn copy_text_to_clipboard(
@@ -59,47 +44,25 @@ impl AppState {
         qh: &QueueHandle<Self>,
     ) -> Result<&'static str, String> {
         self.ensure_data_devices(qh);
-        let fallback_text = text.clone();
+        let (Some(mgr), Some(dev)) = (self.ext_data_mgr.clone(), self.ext_data_dev.clone()) else {
+            return Err("compositor does not support ext_data_control_v1".to_string());
+        };
         self.clipboard.store_text(text);
-
-        if let (Some(mgr), Some(dev)) = (self.ext_data_mgr.clone(), self.ext_data_dev.clone()) {
-            if let Some(old) = self.clip_source.ext.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            for mime in [
-                "text/plain;charset=utf-8",
-                "text/plain",
-                "UTF8_STRING",
-                "STRING",
-            ] {
-                src.offer(mime.to_string());
-            }
-            dev.set_selection(Some(&src));
-            self.clip_source.ext = Some(src);
-            return Ok("ext-data-control");
+        if let Some(old) = self.clip_source.take() {
+            old.destroy();
         }
-
-        if let (Some(mgr), Some(dev)) = (self.wlr_data_mgr.clone(), self.wlr_data_dev.clone()) {
-            if let Some(old) = self.clip_source.wlr.take() {
-                old.destroy();
-            }
-            let src = mgr.create_data_source(qh, ());
-            for mime in [
-                "text/plain;charset=utf-8",
-                "text/plain",
-                "UTF8_STRING",
-                "STRING",
-            ] {
-                src.offer(mime.to_string());
-            }
-            dev.set_selection(Some(&src));
-            self.clip_source.wlr = Some(src);
-            return Ok("wlr-data-control");
+        let src = mgr.create_data_source(qh, ());
+        for mime in [
+            "text/plain;charset=utf-8",
+            "text/plain",
+            "UTF8_STRING",
+            "STRING",
+        ] {
+            src.offer(mime.to_string());
         }
-
-        fallback_wl_copy_text(&fallback_text)?;
-        Ok("wl-copy")
+        dev.set_selection(Some(&src));
+        self.clip_source = Some(src);
+        Ok("ext-data-control")
     }
 
     pub(super) fn run_ocr_on_pixmap(
@@ -129,66 +92,37 @@ impl AppState {
         let output = self.outputs[out_idx].output.clone();
         let shm = self.shm.clone()?;
 
-        // Primary: ext_image_copy_capture_v1 + ext_output_image_capture_source_manager_v1
-        if let (Some(copy_mgr), Some(out_src_mgr)) =
-            (self.ext_copy_mgr.clone(), self.ext_out_src_mgr.clone())
-        {
-            let cap_id = self.next_cap_id;
-            self.next_cap_id += 1;
-            let source = out_src_mgr.create_source(&output, qh, ());
-            let session = copy_mgr.create_session(
-                &source,
-                ext_image_copy_capture_manager_v1::Options::empty(),
-                qh,
-                cap_id,
-            );
-            self.ext_caps.insert(
-                cap_id,
-                ExtCapJob {
-                    _source: source,
-                    session,
-                    frame: None,
-                    width: 0,
-                    height: 0,
-                    formats: Vec::new(),
-                    shm_buf: None,
-                    transform: wl_output::Transform::Normal,
-                    done_meta: false,
-                    ready: false,
-                    failed: false,
-                    stopped: false,
-                },
-            );
-            let res = self.pump_ext_captures(&shm, qh, eq, Duration::from_millis(timeout_ms));
-            if let Some(pm) = res.into_iter().next().map(|(_, pm)| pm) {
-                return Some(pm);
-            }
-        }
-
-        // Fallback: zwlr_screencopy_manager_v1
-        if let Some(sc_mgr) = self.wlr_screencopy_mgr.clone() {
-            let cap_id = self.next_cap_id;
-            self.next_cap_id += 1;
-            let frame = sc_mgr.capture_output(0, &output, qh, cap_id);
-            self.wlr_caps.insert(
-                cap_id,
-                WlrCapJob {
-                    frame,
-                    width: 0,
-                    height: 0,
-                    stride: 0,
-                    format: None,
-                    y_invert: false,
-                    buffer_done: false,
-                    shm_buf: None,
-                    ready: false,
-                    failed: false,
-                },
-            );
-            return self.pump_wlr_capture(cap_id, &shm, qh, eq, Duration::from_millis(timeout_ms));
-        }
-
-        None
+        let (copy_mgr, out_src_mgr) = (self.ext_copy_mgr.clone()?, self.ext_out_src_mgr.clone()?);
+        let cap_id = self.next_cap_id;
+        self.next_cap_id += 1;
+        let source = out_src_mgr.create_source(&output, qh, ());
+        let session = copy_mgr.create_session(
+            &source,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            qh,
+            cap_id,
+        );
+        self.ext_caps.insert(
+            cap_id,
+            ExtCapJob {
+                _source: source,
+                session,
+                frame: None,
+                width: 0,
+                height: 0,
+                formats: Vec::new(),
+                shm_buf: None,
+                transform: wl_output::Transform::Normal,
+                done_meta: false,
+                ready: false,
+                failed: false,
+                stopped: false,
+            },
+        );
+        self.pump_ext_captures(&shm, qh, eq, Duration::from_millis(timeout_ms))
+            .into_iter()
+            .next()
+            .map(|(_, pm)| pm)
     }
 
     pub(super) fn capture_all_toplevels(
@@ -352,94 +286,6 @@ impl AppState {
             job._source.destroy();
         }
         out
-    }
-
-    pub(super) fn pump_wlr_capture(
-        &mut self,
-        cap_id: u64,
-        shm: &wl_shm::WlShm,
-        qh: &QueueHandle<Self>,
-        eq: &mut EventQueue<Self>,
-        budget: Duration,
-    ) -> Option<Pixmap> {
-        let deadline = Instant::now() + budget;
-        let conn = self.conn.clone()?;
-        while Instant::now() < deadline {
-            let _ = eq.dispatch_pending(self);
-            if let Some(job) = self.wlr_caps.get_mut(&cap_id) {
-                if job.buffer_done && job.shm_buf.is_none() && !job.failed {
-                    if let Some(fmt) = job.format {
-                        if let Ok(buf) = ShmBuffer::create(
-                            shm,
-                            qh,
-                            job.width,
-                            job.height,
-                            fmt,
-                            BufferSlot::Capture,
-                        ) {
-                            job.frame.copy(&buf.buffer);
-                            job.shm_buf = Some(buf);
-                        } else {
-                            job.failed = true;
-                        }
-                    } else {
-                        job.failed = true;
-                    }
-                }
-                if job.ready || job.failed {
-                    break;
-                }
-            } else {
-                break;
-            }
-            let _ = conn.flush();
-            let remain = deadline.saturating_duration_since(Instant::now());
-            if remain.is_zero() {
-                break;
-            }
-            if let Some(guard) = eq.prepare_read() {
-                let fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-                let ts = rustix::event::Timespec {
-                    tv_sec: remain.as_secs() as i64,
-                    tv_nsec: remain.subsec_nanos() as i64,
-                };
-                let _ = poll(&mut fds, Some(&ts));
-                if fds[0].revents().contains(PollFlags::IN) {
-                    let _ = guard.read();
-                } else {
-                    drop(guard);
-                }
-            }
-        }
-        let _ = eq.dispatch_pending(self);
-
-        let job = self.wlr_caps.remove(&cap_id)?;
-        let res = if job.ready {
-            job.shm_buf.as_ref().and_then(|buf| {
-                let transform = if job.y_invert {
-                    wl_output::Transform::Flipped180
-                } else {
-                    wl_output::Transform::Normal
-                };
-                convert_shm_to_pixmap(
-                    buf.data(),
-                    buf.width,
-                    buf.height,
-                    if job.stride > 0 {
-                        job.stride
-                    } else {
-                        buf.stride
-                    },
-                    buf.format,
-                    transform,
-                )
-            })
-        } else {
-            None
-        };
-        job.frame.destroy();
-        res
     }
 
     pub(super) fn start_async_toplevel_captures(&mut self, qh: &QueueHandle<Self>) {

@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 3. На **Hyprland** в режиме `floating` компилирует пропатченный плагин **hyprbars** в `~/.local/lib/strawhat/hyprbars.so` (векторные Cairo-иконки `− □ ×`, точный `%WIN%`, живой Aero Snap через `DragController`, защита от перетаскивания полноэкранных окон `SUPER+ЛКМ/ПКМ`, исправление залипания кликов при потере фокуса/сворачивании, работа кнопок поверх fullscreen-окон вроде Citrix, умное размещение отделённых/дочерних плавающих панелей вроде OBS рядом с курсором и `refocus()` при переключении fullscreen/floating) и отключает `suppress-maximize-events` в `windowrules.lua` (с бэкапом).
 4. Применяет конфиг (`strawhat setup --apply`), перезагружает композитор и перезапускает демон.
 
-Опции: `--mode floating|tiling`, `--compositor NAME`, `--ocr-all` (добавить `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Переменная `STRAWHAT_REPO` переопределяет репозиторий (по умолчанию `ExRyuske/strawhat`).
+Опции: `--mode floating|tiling`, `--ocr-all` (добавить `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Переменная `STRAWHAT_REPO` переопределяет репозиторий (по умолчанию `ExRyuske/strawhat`).
 
 Удаление с восстановлением резервных копий конфигов:
 
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
 - **Ноль лишних UI-зависимостей**: ядро на чистом Rust с **`tiny-skia`** + **`fontdue`** без GTK, Qt, Slint, `libfontconfig`, `libwayland-client`, `libxkbcommon`, GPU-драйверов и `libonnxruntime`.
 - **Единый рендер на `tiny-skia`**: все оверлеи (**Overview**, **Dock**, **Switcher**, **Настройки**, **Скриншоты**) рисуются напрямую в Wayland SHM-буферы поверх `wlr-layer-shell` без GPU-оверхеда. Все окна автоматически подхватывают системную тему и акцент (`GTK4`/`GTK3` CSS включая Noctalia/Matugen/Pywal `@import`, KDE `kdeglobals`, GNOME `gsettings`) и поддерживают языки **Авто / EN / RU**.
 - **0% нагрузки в простое**: когда оверлеи закрыты, а док скрыт, поверхности уничтожаются и цикл событий спит в `poll()`. Тяжёлые модели (`PP-OCRv5`) и видео-обои работают в отдельных процессах, не раздувая RAM демона.
-- **Стандартные протоколы Wayland**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1` (`zwlr_screencopy_manager_v1`), `ext_foreign_toplevel_list_v1` / `zwlr_foreign_toplevel_manager_v1`, `ext_data_control_v1` (`zwlr_data_control_v1` / `wl-copy`), `ext_workspace_manager_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
+- **Современные протоколы Wayland**: `zwlr_layer_shell_v1`, `ext_image_copy_capture_v1`, `ext_foreign_toplevel_list_v1`, `ext_data_control_v1`, `wp_cursor_shape_v1`, `wp_fractional_scale_v1`, `wp_viewporter`.
 
 ## Возможности
 
@@ -73,11 +73,11 @@ strawhat zoom <in|out|reset>                         Масштабирован�
 strawhat screenshot [region|ocr|full]                Скриншот / аннотации / OCR
 strawhat ocr-full / ocr-install [default|all|...]    OCR всего экрана / установка PP-OCRv5
 strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Управление Wallpaper Engine через linux-wallpaperengine
-strawhat setup [--apply] [--compositor] [--mode floating|tiling]
+strawhat setup [--apply] [--mode floating|tiling]
 strawhat status / quit / -V, --version
 ```
 
-Поддерживаемые цели `--compositor`: `auto`, `hyprland-lua`, `hyprland-conf` (ядро сфокусировано на Hyprland; трейт `CompositorBackend` сохранён для будущего расширения).
+Нацелен на современный **Hyprland Lua** (`~/.config/hypr/config/strawhat.lua`, IPC `eval hl.*`) и современные протоколы Wayland.
 
 ## Лицензия
 

@@ -9,7 +9,6 @@ fi
 REPO="${STRAWHAT_REPO:-ExRyuske/strawhat}"
 FROM_SOURCE=0
 MODE="floating"
-COMP="auto"
 OCR_PACK="default"
 INSTALL_OCR=1
 INSTALL_HYPRBARS=1
@@ -32,7 +31,6 @@ strawhat installer — установка одной командой
 
 Опции:
   --mode floating|tiling   Режим управления окнами (по умолчанию: floating)
-  --compositor NAME        auto|hyprland-lua|hyprland-conf|sway|niri|kde|gnome
   --ocr-all                Скачать все языковые пакеты PP-OCRv5 (включая korean)
   --no-ocr-models          Не скачивать нейросетевые модели PP-OCRv5
   --no-hyprbars            Не собирать нативный плагин hyprbars для Hyprland
@@ -53,14 +51,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mode=*)
       MODE="${1#*=}"
-      shift
-      ;;
-    --compositor)
-      COMP="${2:-}"
-      shift 2
-      ;;
-    --compositor=*)
-      COMP="${1#*=}"
       shift
       ;;
     --ocr-all)
@@ -118,9 +108,6 @@ reload_compositor() {
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
     hyprctl reload >/dev/null 2>&1 || true
   fi
-  if [[ -n "${SWAYSOCK:-}" ]] && command -v swaymsg >/dev/null 2>&1; then
-    swaymsg reload >/dev/null 2>&1 || true
-  fi
 }
 
 do_uninstall() {
@@ -137,18 +124,11 @@ do_uninstall() {
 
   rm -f "$BIN_DEST"
   rm -rf "$LIB_DIR" "$DATA_DIR"
-  rm -f \
-    "${CFG_DIR}/hypr/config/strawhat.lua" \
-    "${CFG_DIR}/hypr/strawhat.conf" \
-    "${CFG_DIR}/sway/strawhat.conf" \
-    "${CFG_DIR}/niri/strawhat.kdl" \
-    "${CFG_DIR}/autostart/strawhat.desktop"
+  rm -f "${CFG_DIR}/hypr/config/strawhat.lua"
 
   local pairs=(
     "${CFG_DIR}/hypr/hyprland.lua.bak.strawhat:${CFG_DIR}/hypr/hyprland.lua"
     "${CFG_DIR}/hypr/config/windowrules.lua.bak.strawhat:${CFG_DIR}/hypr/config/windowrules.lua"
-    "${CFG_DIR}/hypr/hyprland.conf.bak.strawhat:${CFG_DIR}/hypr/hyprland.conf"
-    "${CFG_DIR}/sway/config.bak.strawhat:${CFG_DIR}/sway/config"
   )
   for pair in "${pairs[@]}"; do
     local bak="${pair%%:*}"
@@ -329,32 +309,17 @@ install_binary() {
   fi
 }
 
-is_hyprland_target() {
-  if [[ "$COMP" == "hyprland-lua" || "$COMP" == "hypr-lua" || "$COMP" == "hyprland-conf" || "$COMP" == "hyprland" || "$COMP" == "hypr" ]]; then
-    return 0
-  fi
-  if [[ "$COMP" == "auto" ]]; then
-    if [[ -f "${CFG_DIR}/hypr/hyprland.lua" || -f "${CFG_DIR}/hypr/hyprland.conf" || -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-      return 0
-    fi
-  fi
-  return 1
-}
-
 build_hyprbars() {
   if [[ "$MODE" != "floating" || "$INSTALL_HYPRBARS" -eq 0 ]]; then
     return 0
   fi
   ensure_compositor_env
-  if ! is_hyprland_target; then
-    return 0
-  fi
   if ! command -v hyprctl >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
-    echo "    [!] Не хватает утилит для сборки hyprbars (нужны hyprctl, g++, make, curl, pkg-config). Будет использован встроенный fallback."
+    echo "    [!] Не хватает утилит для сборки hyprbars (нужны hyprctl, g++, make, curl, pkg-config)."
     return 0
   fi
   if [[ ! -d /usr/include/hyprland ]]; then
-    echo "    [!] Не найдены заголовки /usr/include/hyprland. Сборка hyprbars пропущена (будет использован встроенный fallback)."
+    echo "    [!] Не найдены заголовки /usr/include/hyprland. Сборка hyprbars пропущена."
     return 0
   fi
 
@@ -1199,7 +1164,7 @@ PY
     else
       echo "    [!] Не удалось собрать hyprbars.so (последние строки лога):"
       tail -n 20 "${tmp_dir}/build.log" || true
-      echo "    Продолжаю без hyprbars (будет работать встроенная компактная капсула кнопок)."
+      echo "    Продолжаю без hyprbars."
     fi
   fi
 }
@@ -1209,14 +1174,14 @@ install_binary
 if [[ "$INSTALL_OCR" -eq 1 ]]; then
   echo "==> Загрузка нейросетевых моделей PP-OCRv5 (${OCR_PACK})..."
   if ! "$BIN_DEST" ocr-install "$OCR_PACK"; then
-    echo "    [!] Не удалось скачать модели PP-OCRv5 (нет сети?). При наличии tesseract OCR всё равно будет работать."
+    echo "    [!] Не удалось скачать модели PP-OCRv5 (нет сети?). Повторите позже командой: strawhat ocr-install default"
   fi
 fi
 
 build_hyprbars
 
-echo "==> Применение конфигурации (${COMP}, mode=${MODE})..."
-"$BIN_DEST" setup --compositor "$COMP" --mode "$MODE" --apply
+echo "==> Применение конфигурации (mode=${MODE})..."
+"$BIN_DEST" setup --mode "$MODE" --apply
 
 ensure_compositor_env
 if [[ "$HYPRBARS_UPDATED" -eq 1 && -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then

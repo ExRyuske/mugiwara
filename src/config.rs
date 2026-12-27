@@ -202,11 +202,6 @@ impl ShortcutsConfig {
             format!("{} + {k}", mods.join(" + "))
         }
     }
-
-    pub fn format_hypr_conf(binding: &str) -> (String, String) {
-        let (mods, key) = Self::split_mods_key(binding);
-        (mods.join(" "), Self::map_hypr_key(&key))
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -254,7 +249,6 @@ pub struct AppFolder {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub double_tap_ms: u64,
     pub animation_ms: u64,
     pub zoom_step: f64,
     pub zoom_max: f64,
@@ -284,7 +278,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            double_tap_ms: 450,
             animation_ms: 125,
             zoom_step: 1.18,
             zoom_max: 6.0,
@@ -737,7 +730,6 @@ mod tests {
     #[test]
     fn default_config_sanity() {
         let cfg = Config::default();
-        assert_eq!(cfg.double_tap_ms, 450);
         assert_eq!(cfg.animation_ms, 125);
         assert!(cfg.zoom_step > 1.0 && cfg.zoom_step < 2.0);
         assert!(cfg.zoom_max >= 2.0);
@@ -747,9 +739,8 @@ mod tests {
 
     #[test]
     fn partial_json_keeps_defaults() {
-        let cfg: Config = serde_json::from_str(r#"{"double_tap_ms": 300}"#).unwrap();
-        assert_eq!(cfg.double_tap_ms, 300);
-        assert_eq!(cfg.animation_ms, 125);
+        let cfg: Config = serde_json::from_str(r#"{"animation_ms": 200}"#).unwrap();
+        assert_eq!(cfg.animation_ms, 200);
         assert_eq!(cfg.zoom_max, 6.0);
         assert!(cfg.dock_autohide);
         assert!(cfg.hidden_apps.is_empty());
@@ -781,8 +772,8 @@ mod tests {
         assert_eq!(sc.switcher_prev, "ALT + SHIFT + Tab");
         assert_eq!(sc.switcher_hold_mod(), SwitcherHoldMod::Alt);
         assert_eq!(
-            ShortcutsConfig::format_hypr_conf(&sc.switcher_prev),
-            ("ALT SHIFT".to_string(), "Tab".to_string())
+            ShortcutsConfig::format_hypr_lua(&sc.switcher_prev),
+            "ALT + SHIFT + Tab"
         );
         assert!(sc.set_by_id("switcher_next", "SUPER + Tab".to_string()));
         assert_eq!(sc.switcher_hold_mod(), SwitcherHoldMod::Super);
@@ -816,7 +807,7 @@ mod tests {
 
     #[test]
     fn app_folders_crud_and_dedup() {
-        let parsed: Config = serde_json::from_str(r#"{"double_tap_ms": 250}"#).unwrap();
+        let parsed: Config = serde_json::from_str(r#"{"animation_ms": 150}"#).unwrap();
         assert!(parsed.app_folders.is_empty());
 
         let mut cfg = Config::default();
@@ -858,16 +849,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_ai_config_json_ignored_cleanly() {
+    fn unknown_config_fields_ignored() {
         let cfg: Config = serde_json::from_str(
             r#"{
-                "double_tap_ms": 350,
-                "ai": {"model": "openai/gpt-5", "voice_enabled": true},
-                "shortcuts": {"ai_assistant": "CTRL + Q", "close_window": "SUPER + W"}
+                "animation_ms": 180,
+                "unknown_section": {"foo": true},
+                "shortcuts": {"unknown_shortcut": "CTRL + Q", "close_window": "SUPER + W"}
             }"#,
         )
         .unwrap();
-        assert_eq!(cfg.double_tap_ms, 350);
+        assert_eq!(cfg.animation_ms, 180);
         assert_eq!(cfg.shortcuts.close_window, "SUPER + W");
     }
 }

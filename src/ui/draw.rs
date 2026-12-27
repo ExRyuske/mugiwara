@@ -17,10 +17,6 @@ pub mod theme {
         Color::from_rgba8(r, g, b, a)
     }
 
-    #[allow(dead_code)]
-    pub fn is_light() -> bool {
-        sys::current().is_light
-    }
     pub fn canvas_bg() -> Color {
         c(sys::current().bg, 255)
     }

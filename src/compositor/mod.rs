@@ -1,15 +1,14 @@
 pub mod hyprland;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct MonitorInfo {
     pub name: String,
     pub x: i32,
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    pub reserved: [i32; 4], // [left, top, right, bottom]
     pub scale: f64,
+    pub reserved: [i32; 4], // [left, top, right, bottom]
     pub focused: bool,
 }
 
@@ -25,24 +24,19 @@ impl MonitorInfo {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct WorkspaceInfo {
     pub id: String,
     pub name: String,
-    pub monitor: String,
     pub active: bool,
-    pub window_count: usize,
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct WindowInfo {
     pub id: String,
     pub stable_id: Option<String>,
     pub title: String,
     pub app_id: String,
     pub workspace_id: String,
-    pub workspace_name: String,
     pub monitor: String,
     pub x: i32,
     pub y: i32,
@@ -52,7 +46,6 @@ pub struct WindowInfo {
     pub focused: bool,
     pub minimized: bool,
     pub fullscreen: bool,
-    pub pid: i32,
 }
 
 pub trait CompositorBackend {
@@ -107,9 +100,7 @@ pub trait CompositorBackend {
         Ok(())
     }
     fn get_zoom(&self) -> Option<f64>;
-    /// Returns `Ok(true)` if zoom was applied natively by the compositor,
-    /// or `Ok(false)` if the caller should use the built-in Wayland magnifier fallback.
-    fn set_zoom(&self, factor: f64) -> Result<bool, String>;
+    fn set_zoom(&self, factor: f64) -> Result<(), String>;
 }
 
 pub fn detect_backend() -> Box<dyn CompositorBackend> {
