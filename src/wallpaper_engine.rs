@@ -1546,7 +1546,7 @@ pub fn detect_running_bg(preferred_monitor: Option<&str>) -> Option<String> {
         let Ok(bytes) = fs::read(cmd_path) else {
             continue;
         };
-        if bytes.is_empty() {
+        if bytes.is_empty() || is_lwe_subprocess_cmdline(&bytes) {
             continue;
         }
         let args: Vec<String> = bytes
@@ -1648,12 +1648,90 @@ pub fn find_lwe_libcef_path() -> Option<PathBuf> {
     None
 }
 
-fn build_ld_preload_value(existing: Option<&str>, libcef: &Path) -> String {
-    let lib_str = libcef.to_string_lossy();
-    let mut parts: Vec<String> = vec![lib_str.to_string()];
+const WPE_SHIM_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libstrawhat_wpe_shim.so"));
+
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn ensure_wpe_shim_path() -> Option<PathBuf> {
+    let cache_base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"));
+    let dir = cache_base.join("strawhat");
+    let hash = fnv1a_64_bytes(WPE_SHIM_SO);
+    let fname = format!("libstrawhat_wpe_shim_{hash:016x}.so");
+    let target = dir.join(&fname);
+    if let Ok(meta) = fs::metadata(&target) {
+        if meta.is_file() && meta.len() == WPE_SHIM_SO.len() as u64 {
+            return Some(target);
+        }
+    }
+    fs::create_dir_all(&dir).ok()?;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("libstrawhat_wpe_shim_") && s.ends_with(".so") && s != fname {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let tmp = dir.join(format!("{fname}.tmp"));
+    fs::write(&tmp, WPE_SHIM_SO).ok()?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    fs::rename(&tmp, &target).ok()?;
+    Some(target)
+}
+
+pub fn cef_profile_dir() -> PathBuf {
+    let data_base = env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("share"));
+    data_base.join("strawhat").join("wpe_cef_profile")
+}
+
+pub fn clean_stale_cef_locks(profile_dir: &Path) {
+    for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+        let p = profile_dir.join(lock);
+        let _ = fs::remove_file(p);
+    }
+}
+
+pub fn has_hardware_gpu() -> bool {
+    let Ok(entries) = fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+}
+
+fn is_lwe_subprocess_cmdline(bytes: &[u8]) -> bool {
+    bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .any(|s| s.starts_with(b"--type="))
+}
+
+fn build_ld_preload_list(prepend: &[&Path], existing: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for p in prepend {
+        let s = p.to_string_lossy();
+        if !s.is_empty() && !parts.iter().any(|x| x == s.as_ref()) {
+            parts.push(s.to_string());
+        }
+    }
     if let Some(ex) = existing {
         for part in ex.split(':').map(str::trim).filter(|s| !s.is_empty()) {
-            if part != lib_str.as_ref() && !parts.iter().any(|p| p == part) {
+            if !parts.iter().any(|x| x == part) {
                 parts.push(part.to_string());
             }
         }
@@ -1676,19 +1754,44 @@ pub fn is_web_wallpaper(bg_or_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn plan_uses_web(bg: &str, monitors: &[String], monitor_bgs: &BTreeMap<String, String>) -> bool {
-    if is_web_wallpaper(bg) {
-        return true;
-    }
+fn is_scene_wallpaper(bg_or_path: &str) -> bool {
+    find_item(bg_or_path)
+        .map(|it| it.kind.eq_ignore_ascii_case("scene"))
+        .unwrap_or(false)
+}
+
+fn effective_plan_bgs<'a>(
+    bg: &'a str,
+    monitors: &[String],
+    monitor_bgs: &'a BTreeMap<String, String>,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
     for (idx, mon) in monitors.iter().enumerate() {
         if !mon.is_empty() {
-            let mon_bg = bg_for_monitor(bg, mon, idx, monitor_bgs);
-            if mon_bg != bg && is_web_wallpaper(mon_bg) {
-                return true;
-            }
+            out.push(bg_for_monitor(bg, mon, idx, monitor_bgs));
         }
     }
-    false
+    if out.is_empty() {
+        out.push(bg);
+    }
+    out
+}
+
+fn plan_uses_web(bg: &str, monitors: &[String], monitor_bgs: &BTreeMap<String, String>) -> bool {
+    effective_plan_bgs(bg, monitors, monitor_bgs)
+        .into_iter()
+        .any(is_web_wallpaper)
+}
+
+fn plan_all_web(bg: &str, monitors: &[String], monitor_bgs: &BTreeMap<String, String>) -> bool {
+    let bgs = effective_plan_bgs(bg, monitors, monitor_bgs);
+    !bgs.is_empty() && bgs.into_iter().all(is_web_wallpaper)
+}
+
+fn plan_uses_scene(bg: &str, monitors: &[String], monitor_bgs: &BTreeMap<String, String>) -> bool {
+    effective_plan_bgs(bg, monitors, monitor_bgs)
+        .into_iter()
+        .any(is_scene_wallpaper)
 }
 
 fn hex_rgba_to_float_str(hex8: &str) -> String {
@@ -1978,7 +2081,21 @@ pub fn extract_hd_frame_if_video(item: &WpeItem) -> Option<PathBuf> {
     }
 }
 
-pub fn find_running_lwe_pids() -> Vec<i32> {
+fn parse_proc_stat_is_zombie(stat: &str) -> bool {
+    let Some(close_idx) = stat.rfind(')') else {
+        return false;
+    };
+    let rest = stat.get(close_idx + 1..).unwrap_or("");
+    matches!(rest.trim_start().as_bytes().first(), Some(b'Z' | b'X'))
+}
+
+fn is_proc_zombie(pid: i32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|s| parse_proc_stat_is_zombie(&s))
+        .unwrap_or(false)
+}
+
+fn find_running_lwe_pids_filtered(main_only: bool) -> Vec<i32> {
     let my_pid = std::process::id() as i32;
     let mut pids = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -1995,11 +2112,13 @@ pub fn find_running_lwe_pids() -> Vec<i32> {
         let Ok(pid) = pid_str.parse::<i32>() else {
             continue;
         };
-        if pid <= 0 || pid == my_pid {
+        if pid <= 0 || pid == my_pid || is_proc_zombie(pid) {
             continue;
         }
         let mut matched = false;
+        let mut is_sub = false;
         if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
+            is_sub = is_lwe_subprocess_cmdline(&bytes);
             if let Some(first) = bytes.split(|&b| b == 0).find(|s| !s.is_empty()) {
                 let argv0 = String::from_utf8_lossy(first);
                 let name = Path::new(argv0.as_ref())
@@ -2018,14 +2137,25 @@ pub fn find_running_lwe_pids() -> Vec<i32> {
                 }
             }
         }
-        if matched {
+        if matched && (!main_only || !is_sub) {
             pids.push(pid);
         }
     }
     pids
 }
 
+pub fn find_running_lwe_pids() -> Vec<i32> {
+    find_running_lwe_pids_filtered(false)
+}
+
+pub fn find_running_lwe_main_pids() -> Vec<i32> {
+    find_running_lwe_pids_filtered(true)
+}
+
 pub fn is_pid_alive(pid: u32) -> bool {
+    if is_proc_zombie(pid as i32) {
+        return false;
+    }
     let Some(p) = rustix::process::Pid::from_raw(pid as i32) else {
         return false;
     };
@@ -2058,19 +2188,30 @@ pub fn resume_process_group(pid: u32) -> bool {
 
 pub fn stop_wallpaper() -> Result<(), String> {
     use rustix::process::{kill_process, kill_process_group, Pid, Signal};
-    let pids = find_running_lwe_pids();
-    if pids.is_empty() {
+    let all_pids = find_running_lwe_pids();
+    if all_pids.is_empty() {
         return Ok(());
     }
-    for &raw_pid in &pids {
+    // Resume paused processes first so SIGTERM is delivered immediately.
+    for &raw_pid in &all_pids {
         if let Some(pid) = Pid::from_raw(raw_pid) {
             let _ = kill_process_group(pid, Signal::CONT);
             let _ = kill_process(pid, Signal::CONT);
-            let _ = kill_process_group(pid, Signal::TERM);
+        }
+    }
+    // Signal only main PIDs so CEF subprocesses stay alive while CefShutdown() flushes storage.
+    let main_pids = find_running_lwe_main_pids();
+    let targets = if main_pids.is_empty() {
+        &all_pids
+    } else {
+        &main_pids
+    };
+    for &raw_pid in targets {
+        if let Some(pid) = Pid::from_raw(raw_pid) {
             let _ = kill_process(pid, Signal::TERM);
         }
     }
-    for _ in 0..6 {
+    for _ in 0..36 {
         std::thread::sleep(Duration::from_millis(50));
         if find_running_lwe_pids().is_empty() {
             return Ok(());
@@ -2111,7 +2252,7 @@ fn bg_for_monitor<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_lwe_args(
+pub fn build_lwe_args_with_gpu(
     bg: &str,
     monitors: &[String],
     monitor_bgs: &BTreeMap<String, String>,
@@ -2122,6 +2263,7 @@ pub fn build_lwe_args(
     props: &BTreeMap<String, String>,
     extra_args: &[String],
     assets_dir: Option<&Path>,
+    has_gpu: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(assets) = assets_dir {
@@ -2171,7 +2313,8 @@ pub fn build_lwe_args(
             }
         }
     }
-    if plan_uses_web(bg, monitors, monitor_bgs) && !has_explicit_gpu_flag(extra_args) {
+    // Only disable CEF GPU on software-only environments (no /dev/dri/renderD* node).
+    if plan_uses_web(bg, monitors, monitor_bgs) && !has_gpu && !has_explicit_gpu_flag(extra_args) {
         args.push("--disable-gpu".to_string());
         args.push("--disable-gpu-compositing".to_string());
         args.push("--disable-software-rasterizer".to_string());
@@ -2206,8 +2349,14 @@ pub fn apply_wallpaper_plan(
         );
     }
 
+    let uses_web = plan_uses_web(bg, monitors, monitor_bgs);
+    let all_web = plan_all_web(bg, monitors, monitor_bgs);
+    let uses_scene = plan_uses_scene(bg, monitors, monitor_bgs);
+    let has_gpu = has_hardware_gpu();
+    let no_msaa = !has_gpu || !uses_scene;
+
     let assets = find_steam_wpe_assets_dir();
-    let args = build_lwe_args(
+    let args = build_lwe_args_with_gpu(
         bg,
         monitors,
         monitor_bgs,
@@ -2218,6 +2367,7 @@ pub fn apply_wallpaper_plan(
         props,
         extra_args,
         assets.as_deref(),
+        has_gpu,
     );
     let log_path = lwe_log_path();
     if let Some(parent) = log_path.parent() {
@@ -2230,11 +2380,41 @@ pub fn apply_wallpaper_plan(
     cmd.args(&args)
         .env("XDG_SESSION_TYPE", "wayland")
         .stdin(Stdio::null());
-    if plan_uses_web(bg, monitors, monitor_bgs) {
-        if let Some(libcef) = find_lwe_libcef_path() {
-            let preload = build_ld_preload_value(env::var("LD_PRELOAD").ok().as_deref(), &libcef);
-            cmd.env("LD_PRELOAD", preload);
-        }
+
+    let shim_path = if uses_web || no_msaa {
+        ensure_wpe_shim_path()
+    } else {
+        None
+    };
+    let libcef_path = if uses_web {
+        find_lwe_libcef_path()
+    } else {
+        None
+    };
+    let mut prepend: Vec<&Path> = Vec::new();
+    if let Some(ref s) = shim_path {
+        prepend.push(s.as_path());
+    }
+    if let Some(ref l) = libcef_path {
+        prepend.push(l.as_path());
+    }
+    if !prepend.is_empty() {
+        let preload = build_ld_preload_list(&prepend, env::var("LD_PRELOAD").ok().as_deref());
+        cmd.env("LD_PRELOAD", preload);
+    }
+    if uses_web {
+        let profile = cef_profile_dir();
+        let _ = fs::create_dir_all(&profile);
+        clean_stale_cef_locks(&profile);
+        cmd.env("STRAWHAT_CEF_PROFILE", &profile);
+        let eff_fps = if fps > 0 { fps.clamp(1, 60) } else { 30 };
+        cmd.env("STRAWHAT_WPE_FPS", eff_fps.to_string());
+    }
+    if all_web {
+        cmd.env("STRAWHAT_WPE_WEB_OPTIMIZE", "1");
+    }
+    if no_msaa {
+        cmd.env("STRAWHAT_WPE_NO_MSAA", "1");
     }
     if let Some(wd) = detect_wayland_display() {
         cmd.env("WAYLAND_DISPLAY", wd);
@@ -2288,7 +2468,11 @@ pub fn apply_wallpaper_plan(
             ));
         }
     }
-    Ok(child.id())
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 #[cfg(test)]
@@ -2436,7 +2620,7 @@ mod tests {
             "".to_string(),
         ];
 
-        let args = build_lwe_args(
+        let args = build_lwe_args_with_gpu(
             "111",
             &["DP-1".to_string(), "HDMI-A-1".to_string()],
             &mon_bgs,
@@ -2447,6 +2631,7 @@ mod tests {
             &props,
             &extra,
             Some(Path::new("/steam/wpe/assets")),
+            false,
         );
         assert_eq!(
             args,
@@ -2477,7 +2662,7 @@ mod tests {
             ]
         );
 
-        let silent_args = build_lwe_args(
+        let silent_args = build_lwe_args_with_gpu(
             "333",
             &[],
             &BTreeMap::new(),
@@ -2488,6 +2673,7 @@ mod tests {
             &BTreeMap::new(),
             &[],
             None,
+            false,
         );
         assert_eq!(
             silent_args,
@@ -2690,7 +2876,7 @@ mod tests {
         mixed_props.insert("volume".to_string(), "50".to_string());
         mixed_props.insert("rate".to_string(), "100".to_string());
         mixed_props.insert("spin".to_string(), "1".to_string());
-        let args = build_lwe_args(
+        let args = build_lwe_args_with_gpu(
             "999999",
             &[],
             &BTreeMap::new(),
@@ -2701,6 +2887,7 @@ mod tests {
             &mixed_props,
             &[],
             None,
+            false,
         );
         assert!(args.contains(&"spin=1".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("alignment=")));
@@ -2792,17 +2979,18 @@ mod tests {
 
     #[test]
     fn builds_ld_preload_and_web_gpu_flags() {
+        let shim = Path::new("/home/u/.cache/strawhat/libstrawhat_wpe_shim_0123.so");
         let lib = Path::new("/opt/linux-wallpaperengine/libcef.so");
         assert_eq!(
-            build_ld_preload_value(None, lib),
-            "/opt/linux-wallpaperengine/libcef.so"
+            build_ld_preload_list(&[shim, lib], None),
+            "/home/u/.cache/strawhat/libstrawhat_wpe_shim_0123.so:/opt/linux-wallpaperengine/libcef.so"
         );
         assert_eq!(
-            build_ld_preload_value(
+            build_ld_preload_list(
+                &[shim, lib],
                 Some("/usr/lib/foo.so:/opt/linux-wallpaperengine/libcef.so:/usr/lib/bar.so"),
-                lib
             ),
-            "/opt/linux-wallpaperengine/libcef.so:/usr/lib/foo.so:/usr/lib/bar.so"
+            "/home/u/.cache/strawhat/libstrawhat_wpe_shim_0123.so:/opt/linux-wallpaperengine/libcef.so:/usr/lib/foo.so:/usr/lib/bar.so"
         );
 
         let web_dir = env::temp_dir().join(format!("strawhat-wpe-web-{}", std::process::id()));
@@ -2816,7 +3004,8 @@ mod tests {
         fs::write(web_dir.join("index.html"), "<html></html>").unwrap();
 
         let web_path = web_dir.to_string_lossy().to_string();
-        let web_args = build_lwe_args(
+        // Software-only host (has_gpu = false) disables CEF GPU for web wallpapers.
+        let web_args_sw = build_lwe_args_with_gpu(
             &web_path,
             &[],
             &BTreeMap::new(),
@@ -2827,13 +3016,32 @@ mod tests {
             &BTreeMap::new(),
             &[],
             None,
+            false,
         );
-        assert!(web_args.contains(&"--disable-gpu".to_string()));
-        assert!(web_args.contains(&"--disable-gpu-compositing".to_string()));
-        assert!(web_args.contains(&"--disable-software-rasterizer".to_string()));
+        assert!(web_args_sw.contains(&"--disable-gpu".to_string()));
+        assert!(web_args_sw.contains(&"--disable-gpu-compositing".to_string()));
+        assert!(web_args_sw.contains(&"--disable-software-rasterizer".to_string()));
 
-        // Explicit user GPU override suppresses auto-added flags
-        let custom_args = build_lwe_args(
+        // Hardware GPU host (has_gpu = true) preserves WebGL2 & GPU compositing.
+        let web_args_hw = build_lwe_args_with_gpu(
+            &web_path,
+            &[],
+            &BTreeMap::new(),
+            60,
+            50,
+            true,
+            "fill",
+            &BTreeMap::new(),
+            &[],
+            None,
+            true,
+        );
+        assert!(!web_args_hw.contains(&"--disable-gpu".to_string()));
+        assert!(!web_args_hw.contains(&"--disable-gpu-compositing".to_string()));
+        assert!(!web_args_hw.contains(&"--disable-software-rasterizer".to_string()));
+
+        // Explicit user GPU override suppresses auto-added flags even on software hosts.
+        let custom_args = build_lwe_args_with_gpu(
             &web_path,
             &[],
             &BTreeMap::new(),
@@ -2844,11 +3052,12 @@ mod tests {
             &BTreeMap::new(),
             &["--enable-gpu".to_string()],
             None,
+            false,
         );
         assert!(!custom_args.contains(&"--disable-gpu".to_string()));
         assert!(custom_args.contains(&"--enable-gpu".to_string()));
 
-        // Non-web (video) wallpaper does NOT get GPU disable flags
+        // Non-web (video) wallpaper does NOT get GPU disable flags.
         let vid_dir = env::temp_dir().join(format!("strawhat-wpe-vid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&vid_dir);
         fs::create_dir_all(&vid_dir).unwrap();
@@ -2858,7 +3067,7 @@ mod tests {
         )
         .unwrap();
         fs::write(vid_dir.join("loop.mp4"), b"mp4").unwrap();
-        let vid_args = build_lwe_args(
+        let vid_args = build_lwe_args_with_gpu(
             &vid_dir.to_string_lossy(),
             &[],
             &BTreeMap::new(),
@@ -2869,9 +3078,39 @@ mod tests {
             &BTreeMap::new(),
             &[],
             None,
+            false,
         );
         assert!(!vid_args.contains(&"--disable-gpu".to_string()));
 
+        assert!(!is_lwe_subprocess_cmdline(
+            b"./linux-wallpaperengine\0--fps\x0030\0"
+        ));
+        assert!(is_lwe_subprocess_cmdline(
+            b"/opt/linux-wallpaperengine/linux-wallpaperengine\0--type=renderer\0"
+        ));
+        assert!(is_lwe_subprocess_cmdline(
+            b"/opt/linux-wallpaperengine/linux-wallpaperengine\0--type=zygote\0"
+        ));
+
+        let prof = env::temp_dir().join(format!("strawhat-cef-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&prof);
+        fs::create_dir_all(prof.join("Default")).unwrap();
+        fs::write(prof.join("SingletonLock"), b"1").unwrap();
+        fs::write(prof.join("SingletonSocket"), b"2").unwrap();
+        fs::write(prof.join("SingletonCookie"), b"3").unwrap();
+        fs::write(prof.join("Default").join("Preferences"), b"{}").unwrap();
+        clean_stale_cef_locks(&prof);
+        assert!(!prof.join("SingletonLock").exists());
+        assert!(!prof.join("SingletonSocket").exists());
+        assert!(!prof.join("SingletonCookie").exists());
+        assert!(prof.join("Default").join("Preferences").is_file());
+
+        assert!(!parse_proc_stat_is_zombie("123 (linux-wallpaper) S 1 123"));
+        assert!(!parse_proc_stat_is_zombie("123 (a)b) R 1 123"));
+        assert!(parse_proc_stat_is_zombie("123 (linux-wallpaper) Z 1 123"));
+        assert!(parse_proc_stat_is_zombie("123 (weird (name)) X 1 123"));
+
+        let _ = fs::remove_dir_all(&prof);
         let _ = fs::remove_dir_all(&web_dir);
         let _ = fs::remove_dir_all(&vid_dir);
     }

@@ -207,9 +207,14 @@ impl AppState {
             if !self.wpe_busy && !crate::wallpaper_engine::is_running() {
                 self.request_wpe_apply();
             } else if !self.wpe_busy {
-                self.wpe_child_pid = crate::wallpaper_engine::find_running_lwe_pids()
+                self.wpe_child_pid = crate::wallpaper_engine::find_running_lwe_main_pids()
                     .into_iter()
                     .next()
+                    .or_else(|| {
+                        crate::wallpaper_engine::find_running_lwe_pids()
+                            .into_iter()
+                            .next()
+                    })
                     .map(|p| p as u32);
             }
         }
