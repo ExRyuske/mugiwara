@@ -7,6 +7,8 @@ impl AppState {
         self.dock_hide_at = None;
         self.dock_anim_start = None;
         self.dock_needs_render = false;
+        self.dock_anim_cache = None;
+        self.dock_last_sig = 0;
         if let Some(d) = self.dock_surf.take() {
             d.destroy();
         }
@@ -120,10 +122,23 @@ impl AppState {
     }
 
     pub(super) fn sync_dock(&mut self, qh: &QueueHandle<Self>, eq: &mut EventQueue<Self>) {
-        if !self.config.dock_enabled
-            || !matches!(self.active_mode, ActiveMode::None)
-            || self.has_fullscreen_on_active_ws()
-        {
+        if !self.config.dock_enabled || !matches!(self.active_mode, ActiveMode::None) {
+            self.hide_dock();
+            return;
+        }
+        let wins = self.current_windows();
+        let workspaces = self.current_workspaces(&wins);
+        let active_ws_ids: Vec<String> = workspaces
+            .iter()
+            .filter(|w| w.active)
+            .map(|w| w.id.clone())
+            .collect();
+        let has_fs = wins.iter().any(|w| {
+            w.fullscreen
+                && !w.minimized
+                && (active_ws_ids.is_empty() || active_ws_ids.contains(&w.workspace_id))
+        });
+        if has_fs {
             self.hide_dock();
             return;
         }
@@ -132,10 +147,11 @@ impl AppState {
         else {
             return;
         };
-        if crate::ui::theme::refresh_system_theme(self.config.follow_system_theme) {
+        let theme_changed = crate::ui::theme::refresh_system_theme(self.config.follow_system_theme);
+        if theme_changed {
+            self.dock_anim_cache = None;
             self.dock_needs_render = true;
         }
-        let wins = self.current_windows();
         self.dock_state
             .rebuild(&self.config.pinned_apps, &wins, &self.apps);
 
@@ -165,11 +181,38 @@ impl AppState {
             .max(320);
         let target_h = (176.0 * density).ceil() as u32;
 
+        // Hash dock visual signature so unchanged compositor events never trigger SHM uploads.
+        let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: &[u8]| {
+            for &x in b {
+                sig ^= x as u64;
+                sig = sig.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&target_w.to_le_bytes());
+        mix(&target_h.to_le_bytes());
+        mix(&(cur_scale.to_bits()).to_le_bytes());
+        mix(&[self.config.dock_autohide as u8, theme_changed as u8]);
+        for it in &self.dock_state.items {
+            mix(it.key.as_bytes());
+            mix(&[
+                it.pinned as u8,
+                it.has_focused as u8,
+                it.all_minimized as u8,
+                it.window_ids.len() as u8,
+            ]);
+        }
+
         let needs_create = self
             .dock_surf
             .as_ref()
             .map(|d| d.closed_by_compositor)
             .unwrap_or(true);
+        if !needs_create && sig == self.dock_last_sig && !theme_changed {
+            return;
+        }
+        self.dock_last_sig = sig;
+        self.dock_anim_cache = None;
         if needs_create {
             if let Some(old) = self.dock_surf.take() {
                 old.destroy();
@@ -300,23 +343,41 @@ impl AppState {
                     &mut self.icons,
                     false,
                 );
-            } else if let Some(mut tmp) = Pixmap::new(pw, ph) {
-                tmp.fill(Color::TRANSPARENT);
-                self.dock_state
-                    .render(&mut tmp, ui_scale, &mut self.text, &mut self.icons, false);
-                let dy = (1.0 - progress) * 68.0 * ui_scale;
-                let paint = PixmapPaint {
-                    opacity: progress,
-                    ..PixmapPaint::default()
-                };
-                pixmap.draw_pixmap(
-                    0,
-                    0,
-                    tmp.as_ref(),
-                    &paint,
-                    Transform::from_translate(0.0, dy),
-                    None,
-                );
+                self.dock_anim_cache = Some(pixmap.clone());
+            } else {
+                let need_cache = self
+                    .dock_anim_cache
+                    .as_ref()
+                    .map(|c| c.width() != pw || c.height() != ph)
+                    .unwrap_or(true);
+                if need_cache {
+                    if let Some(mut tmp) = Pixmap::new(pw, ph) {
+                        tmp.fill(Color::TRANSPARENT);
+                        self.dock_state.render(
+                            &mut tmp,
+                            ui_scale,
+                            &mut self.text,
+                            &mut self.icons,
+                            false,
+                        );
+                        self.dock_anim_cache = Some(tmp);
+                    }
+                }
+                if let Some(cached) = &self.dock_anim_cache {
+                    let dy = (1.0 - progress) * 68.0 * ui_scale;
+                    let paint = PixmapPaint {
+                        opacity: progress,
+                        ..PixmapPaint::default()
+                    };
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        cached.as_ref(),
+                        &paint,
+                        Transform::from_translate(0.0, dy),
+                        None,
+                    );
+                }
             }
             if !self.config.dock_autohide || self.dock_target > 0.5 {
                 for rect in self.dock_state.desktop_input_rects(ph as f32) {
@@ -351,7 +412,7 @@ impl AppState {
         d.scratch = Some(pixmap);
     }
 
-    pub(super) fn handle_dock_motion(&mut self, sx: f32, sy: f32, qh: &QueueHandle<Self>) {
+    pub(super) fn handle_dock_motion(&mut self, sx: f32, sy: f32, _qh: &QueueHandle<Self>) {
         let scale = self
             .dock_surf
             .as_ref()
@@ -374,7 +435,8 @@ impl AppState {
             };
             self.set_cursor_shape(shape);
             if changed {
-                self.render_dock(qh);
+                self.dock_anim_cache = None;
+                self.dock_needs_render = true;
             }
             return;
         }
@@ -386,7 +448,8 @@ impl AppState {
         };
         self.set_cursor_shape(shape);
         if self.dock_state.set_hover(hit) {
-            self.render_dock(qh);
+            self.dock_anim_cache = None;
+            self.dock_needs_render = true;
         }
     }
 
@@ -504,6 +567,7 @@ impl AppState {
         if button == BTN_RIGHT {
             if let DockHit::App(idx) = hit {
                 self.dock_state.open_context_menu(idx);
+                self.dock_anim_cache = None;
                 self.render_dock(qh);
             }
             return;

@@ -1,9 +1,12 @@
 use crate::apps::icons::IconCache;
 use fontdue::{Font, FontSettings, Metrics};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
-    Rect, Stroke, Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap,
+    PixmapPaint, Rect, Stroke, Transform,
 };
 
 const FONT_REGULAR: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
@@ -100,7 +103,95 @@ pub mod theme {
 pub struct TextRenderer {
     regular: Font,
     bold: Font,
+    fallbacks_regular: Vec<Font>,
+    fallbacks_bold: Vec<Font>,
+    loaded_font_keys: HashSet<(PathBuf, u32)>,
+    probed_blocks: HashSet<(u32, bool)>,
     cache: HashMap<(char, u32, bool), (Metrics, Vec<u8>)>,
+}
+
+fn is_ignorable_char(ch: char) -> bool {
+    let cp = ch as u32;
+    cp < 0x20
+        || matches!(
+            ch,
+            '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{2060}'
+                | '\u{FEFF}'
+                | '\u{FE0E}'
+                | '\u{FE0F}'
+        )
+        || (0x1F3FB..=0x1F3FF).contains(&cp)
+}
+
+fn is_emoji_or_symbol_unmapped(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x1F000..=0x1FAFF).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x2300..=0x23FF).contains(&cp)
+        || (0x2B00..=0x2BFF).contains(&cp)
+        || (0xE000..=0xF8FF).contains(&cp)
+}
+
+fn find_system_font_for_char(ch: char, bold: bool) -> Option<(PathBuf, u32)> {
+    let hex = format!("{:x}", ch as u32);
+    let weight = if bold { 200 } else { 80 };
+    let query = format!(":charset={hex}:scalable=true:color=false:weight={weight}");
+    if let Ok(out) = Command::new("fc-match")
+        .args(["-f", "%{file}\t%{index}\n", &query])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let mut parts = trimmed.split('\t');
+                let file_str = parts.next().unwrap_or("").trim();
+                let idx = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                if !file_str.is_empty() {
+                    let path = PathBuf::from(file_str);
+                    if path.is_file() {
+                        return Some((path, idx));
+                    }
+                }
+            }
+        }
+    }
+    let fallback_paths: &[&str] = if bold {
+        &[
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansThai-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+        ]
+    };
+    for cand in fallback_paths {
+        let p = PathBuf::from(cand);
+        if p.is_file() {
+            return Some((p, 0));
+        }
+    }
+    None
 }
 
 impl TextRenderer {
@@ -112,7 +203,56 @@ impl TextRenderer {
         Self {
             regular,
             bold,
+            fallbacks_regular: Vec::new(),
+            fallbacks_bold: Vec::new(),
+            loaded_font_keys: HashSet::new(),
+            probed_blocks: HashSet::new(),
             cache: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inject_test_fallback(&mut self, font: Font) {
+        self.fallbacks_regular.push(font);
+    }
+
+    fn has_in_fallbacks(&self, ch: char, bold: bool) -> bool {
+        let (pref, alt) = if bold {
+            (&self.fallbacks_bold, &self.fallbacks_regular)
+        } else {
+            (&self.fallbacks_regular, &self.fallbacks_bold)
+        };
+        pref.iter().chain(alt.iter()).any(|f| f.has_glyph(ch))
+    }
+
+    fn ensure_fallback_for(&mut self, ch: char, bold: bool) {
+        let primary = if bold { &self.bold } else { &self.regular };
+        if primary.has_glyph(ch) || self.has_in_fallbacks(ch, bold) {
+            return;
+        }
+        let block = ch as u32 >> 7;
+        if !self.probed_blocks.insert((block, bold)) {
+            return;
+        }
+        let Some((path, idx)) = find_system_font_for_char(ch, bold) else {
+            return;
+        };
+        if !self.loaded_font_keys.insert((path.clone(), idx)) {
+            return;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            return;
+        };
+        let settings = FontSettings {
+            collection_index: idx,
+            ..FontSettings::default()
+        };
+        if let Ok(font) = Font::from_bytes(bytes, settings) {
+            if bold {
+                self.fallbacks_bold.push(font);
+            } else {
+                self.fallbacks_regular.push(font);
+            }
         }
     }
 
@@ -120,8 +260,34 @@ impl TextRenderer {
         let key_size = (px_size * 2.0).round() as u32;
         let key = (ch, key_size, bold);
         if !self.cache.contains_key(&key) {
-            let font = if bold { &self.bold } else { &self.regular };
-            let raster = font.rasterize(ch, px_size);
+            let raster = if is_ignorable_char(ch) {
+                (Metrics::default(), Vec::new())
+            } else {
+                let primary_has = if bold {
+                    self.bold.has_glyph(ch)
+                } else {
+                    self.regular.has_glyph(ch)
+                };
+                if primary_has {
+                    let font = if bold { &self.bold } else { &self.regular };
+                    font.rasterize(ch, px_size)
+                } else {
+                    self.ensure_fallback_for(ch, bold);
+                    let (pref, alt) = if bold {
+                        (&self.fallbacks_bold, &self.fallbacks_regular)
+                    } else {
+                        (&self.fallbacks_regular, &self.fallbacks_bold)
+                    };
+                    if let Some(fb) = pref.iter().chain(alt.iter()).find(|f| f.has_glyph(ch)) {
+                        fb.rasterize(ch, px_size)
+                    } else if is_emoji_or_symbol_unmapped(ch) {
+                        (Metrics::default(), Vec::new())
+                    } else {
+                        let font = if bold { &self.bold } else { &self.regular };
+                        font.rasterize(ch, px_size)
+                    }
+                }
+            };
             self.cache.insert(key, raster);
         }
         self.cache.get(&key).unwrap()
@@ -1057,6 +1223,25 @@ pub fn draw_close_icon(
     }
 }
 
+pub fn draw_check_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, stroke_w: f32, color: Color) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 0.72 * r, cy + 0.05 * r);
+    pb.line_to(cx - 0.18 * r, cy + 0.58 * r);
+    pb.line_to(cx + 0.78 * r, cy - 0.52 * r);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
 pub fn draw_grid_dots_icon(
     pixmap: &mut Pixmap,
     cx: f32,
@@ -1221,5 +1406,46 @@ pub fn render_snap_preview(pixmap: &mut Pixmap, rect: crate::ui::overview::RectF
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignorable_and_unmapped_emoji_do_not_render_tofu() {
+        let mut tr = TextRenderer::new();
+        for ch in [
+            '\u{FE0F}',
+            '\u{200D}',
+            '\u{1F3FB}',
+            '🌐',
+            '\u{1F1FA}',
+            '\u{1F1F8}',
+            '💫',
+        ] {
+            let (adv, is_empty) = {
+                let (m, bmp) = tr.glyph(ch, 14.0, false);
+                (m.advance_width, bmp.is_empty())
+            };
+            if !tr.regular.has_glyph(ch) && !tr.has_in_fallbacks(ch, false) {
+                assert_eq!(adv, 0.0, "expected zero advance for {ch:?}");
+                assert!(is_empty, "expected empty bitmap for {ch:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_font_renders_missing_glyph_without_tofu() {
+        let mut tr = TextRenderer::new();
+        let fb = Font::from_bytes(FONT_REGULAR, FontSettings::default()).unwrap();
+        tr.inject_test_fallback(fb);
+        assert!(tr.has_in_fallbacks('A', false));
+        let mut pm = Pixmap::new(64, 32).unwrap();
+        tr.draw(&mut pm, "A🌐B", 4.0, 20.0, 14.0, Color::WHITE, false);
+        let w = tr.measure("AB", 14.0, false);
+        let w_emoji = tr.measure("A🌐B", 14.0, false);
+        assert!(w_emoji >= w);
     }
 }

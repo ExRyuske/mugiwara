@@ -152,27 +152,30 @@ impl LayerSurfaceBuf {
         self.scratch.take()
     }
 
-    pub(super) fn commit_pixmap(
+    pub(super) fn commit_pixmap_damaged(
         &mut self,
         shm: &wl_shm::WlShm,
         qh: &QueueHandle<AppState>,
         pixmap: &Pixmap,
         slot: fn(usize) -> BufferSlot,
         frame_cb: Option<CallbackKind>,
+        damage: Option<DamageRect>,
     ) -> bool {
-        let (pw, ph) = (pixmap.width(), pixmap.height());
-        let Ok((_, buf)) = self.buffers.acquire_with(shm, qh, pw, ph, slot) else {
+        let Ok((buffer, dr)) = self
+            .buffers
+            .acquire_and_write_damaged(shm, qh, pixmap, slot, damage)
+        else {
             return false;
         };
-        buf.write_pixmap_argb8888(pixmap);
         if let Some(vp) = &self.viewport {
             vp.set_destination(self.logical_w as i32, self.logical_h as i32);
         } else {
             self.surface
                 .set_buffer_scale(self.scale_num.round().max(1.0) as i32);
         }
-        self.surface.attach(Some(&buf.buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, pw as i32, ph as i32);
+        self.surface.attach(Some(buffer), 0, 0);
+        self.surface
+            .damage_buffer(dr.x as i32, dr.y as i32, dr.w as i32, dr.h as i32);
         if let Some(kind) = frame_cb {
             if !self.frame_pending {
                 self.surface.frame(qh, kind);
@@ -182,6 +185,17 @@ impl LayerSurfaceBuf {
         }
         self.surface.commit();
         true
+    }
+
+    pub(super) fn commit_pixmap(
+        &mut self,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<AppState>,
+        pixmap: &Pixmap,
+        slot: fn(usize) -> BufferSlot,
+        frame_cb: Option<CallbackKind>,
+    ) -> bool {
+        self.commit_pixmap_damaged(shm, qh, pixmap, slot, frame_cb, None)
     }
 
     pub(super) fn attach_reusable(&mut self, buffers: DoubleBuffer, scratch: Option<Pixmap>) {

@@ -173,9 +173,11 @@ impl WallpaperCache {
             }
         }
 
-        // 2. Active Wallpaper Engine (running process or configured bg hint)
-        let wpe_ref =
-            wallpaper_engine::detect_running_bg(None).or_else(|| self.wpe_bg_hint.clone());
+        // 2. Active Wallpaper Engine (prefer cached hint to avoid /proc scan on every open)
+        let wpe_ref = self
+            .wpe_bg_hint
+            .clone()
+            .or_else(|| wallpaper_engine::detect_running_bg(None));
         if let Some(bg) = wpe_ref {
             if let Some(item) = wallpaper_engine::find_item(&bg) {
                 if let Some(p) = wallpaper_engine::resolve_preview_for_item(&item) {

@@ -581,6 +581,26 @@ mod tests {
         assert_eq!(tl.h + bl.h + 12, 765);
         assert_eq!(bot.y, bl.y);
         assert_eq!(bot.w, 1272);
+
+        // Zero-gap flush snapping
+        let zmax = compute_target_geom(wa, SnapState::Maximized, 0);
+        let zleft = compute_target_geom(wa, SnapState::Left, 0);
+        let zright = compute_target_geom(wa, SnapState::Right, 0);
+        let ztl = compute_target_geom(wa, SnapState::TopLeft, 0);
+        let zbl = compute_target_geom(wa, SnapState::BottomLeft, 0);
+        assert_eq!(
+            zmax,
+            WindowGeom {
+                x: wa.0,
+                y: wa.1,
+                w: wa.2,
+                h: wa.3,
+            }
+        );
+        assert_eq!(zleft.x, wa.0);
+        assert_eq!(zleft.x + zleft.w, zright.x);
+        assert_eq!(zright.x + zright.w, wa.0 + wa.2);
+        assert_eq!(ztl.y + ztl.h, zbl.y);
     }
 
     #[test]

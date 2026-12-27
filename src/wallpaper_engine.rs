@@ -25,6 +25,17 @@ pub struct WpeProperty {
     pub label: String,
     pub kind: WpePropertyKind,
     pub value: String,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub step: Option<f64>,
+    pub options: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WpeItemSource {
+    Workshop,
+    Custom,
+    Builtin,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +44,7 @@ pub struct WpeItem {
     pub dir: PathBuf,
     pub title: String,
     pub kind: String,
+    pub source: WpeItemSource,
     pub preview_path: Option<PathBuf>,
     pub file_path: Option<PathBuf>,
     pub properties: Vec<WpeProperty>,
@@ -364,6 +376,63 @@ fn value_to_compact_string(v: &Value) -> String {
     }
 }
 
+fn strip_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn parse_color_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let t = raw.trim();
+    if let Some(hex) = t.strip_prefix('#') {
+        let bytes = hex.as_bytes();
+        if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        return match bytes.len() {
+            3 | 4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some((r, g, b))
+            }
+            6 | 8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some((r, g, b))
+            }
+            _ => None,
+        };
+    }
+    let parts: Vec<f64> = t
+        .split_whitespace()
+        .filter_map(|p| p.parse::<f64>().ok())
+        .collect();
+    if parts.len() >= 3 {
+        let to_u8 = |v: f64| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+        return Some((to_u8(parts[0]), to_u8(parts[1]), to_u8(parts[2])));
+    }
+    None
+}
+
+pub fn format_color_float(r: u8, g: u8, b: u8) -> String {
+    format!(
+        "{:.4} {:.4} {:.4}",
+        r as f64 / 255.0,
+        g as f64 / 255.0,
+        b as f64 / 255.0
+    )
+}
+
 pub fn parse_project_properties(general: Option<&Value>) -> Vec<WpeProperty> {
     let Some(props) = general
         .and_then(|g| g.get("properties"))
@@ -371,7 +440,7 @@ pub fn parse_project_properties(general: Option<&Value>) -> Vec<WpeProperty> {
     else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<(i64, WpeProperty)> = Vec::new();
     for (key, raw) in props {
         let Some(obj) = raw.as_object() else {
             continue;
@@ -381,7 +450,12 @@ pub fn parse_project_properties(general: Option<&Value>) -> Vec<WpeProperty> {
             .and_then(Value::as_str)
             .unwrap_or("text")
             .to_ascii_lowercase();
-        if kind_str == "group" || key.trim().is_empty() {
+        if key.trim().is_empty()
+            || matches!(
+                kind_str.as_str(),
+                "group" | "image" | "scenetexture" | "file" | "directory"
+            )
+        {
             continue;
         }
         let kind = match kind_str.as_str() {
@@ -391,26 +465,63 @@ pub fn parse_project_properties(general: Option<&Value>) -> Vec<WpeProperty> {
             "combo" | "combobox" => WpePropertyKind::Combo,
             _ => WpePropertyKind::Text,
         };
-        let label = obj
+        if kind == WpePropertyKind::Text && !obj.contains_key("value") {
+            continue;
+        }
+        let raw_label = obj
             .get("text")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(key)
-            .trim()
-            .to_string();
+            .unwrap_or(key);
+        let label = if raw_label.trim() == "ui_browse_properties_scheme_color" {
+            "Scheme Color".to_string()
+        } else {
+            let cleaned = strip_html_tags(raw_label);
+            if cleaned.is_empty() {
+                key.clone()
+            } else {
+                cleaned
+            }
+        };
         let value = obj
             .get("value")
             .map(value_to_compact_string)
             .unwrap_or_default();
-        out.push(WpeProperty {
-            key: key.clone(),
-            label,
-            kind,
-            value,
-        });
+        let min = obj.get("min").and_then(Value::as_f64);
+        let max = obj.get("max").and_then(Value::as_f64);
+        let step = obj.get("step").and_then(Value::as_f64);
+        let options = obj
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|it| {
+                        let o = it.as_object()?;
+                        let val = o.get("value").map(value_to_compact_string)?;
+                        let lbl_raw = o.get("label").and_then(Value::as_str).unwrap_or(&val);
+                        let lbl = strip_html_tags(lbl_raw);
+                        Some((if lbl.is_empty() { val.clone() } else { lbl }, val))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let order = obj.get("order").and_then(Value::as_i64).unwrap_or(i64::MAX);
+        out.push((
+            order,
+            WpeProperty {
+                key: key.clone(),
+                label,
+                kind,
+                value,
+                min,
+                max,
+                step,
+                options,
+            },
+        ));
     }
-    out.sort_by(|a, b| a.key.cmp(&b.key));
-    out
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    out.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Translates Windows/Proton paths from Wallpaper Engine `config.json` into Linux paths or IDs.
@@ -828,7 +939,336 @@ pub fn parse_steam_wpe_config_str(raw: &str, install_dir: &Path) -> Option<Steam
     Some(state)
 }
 
-pub fn parse_project_dir(dir: &Path) -> Option<WpeItem> {
+pub fn custom_wallpapers_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("strawhat").join("wallpapers");
+    }
+    home_dir().join(".local/share/strawhat/wallpapers")
+}
+
+pub fn workshop_dirs_mtime_sig() -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        for b in v.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let mut dirs = workshop_dirs();
+    dirs.push(custom_wallpapers_dir());
+    for d in dirs {
+        if let Ok(meta) = fs::metadata(&d) {
+            let ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_nanos() as u64)
+                .unwrap_or(0);
+            mix(ns);
+        }
+        let count = fs::read_dir(&d)
+            .map(|rd| rd.flatten().count() as u64)
+            .unwrap_or(0);
+        mix(count);
+    }
+    hash
+}
+
+pub fn open_steam_workshop(item_id: Option<&str>) -> Result<(), String> {
+    let clean_id = item_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    let (steam_uri, web_url) = match clean_id {
+        Some(id) => (
+            format!("steam://url/CommunityFilePage/{id}"),
+            format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"),
+        ),
+        None => (
+            "steam://url/SteamWorkshopPage/431960".to_string(),
+            "https://steamcommunity.com/app/431960/workshop/".to_string(),
+        ),
+    };
+    let mut cmd = if find_in_path("steam").is_some() {
+        let mut c = Command::new("steam");
+        c.arg(&steam_uri);
+        c
+    } else if find_in_path("xdg-open").is_some() {
+        let mut c = Command::new("xdg-open");
+        c.arg(&web_url);
+        c
+    } else {
+        return Err("neither 'steam' nor 'xdg-open' found in PATH".to_string());
+    };
+    cmd.env("XDG_SESSION_TYPE", "wayland")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(wd) = detect_wayland_display() {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(disp) = detect_x11_display() {
+        cmd.env("DISPLAY", disp);
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = rustix::process::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to open Steam Workshop: {e}"))?;
+    Ok(())
+}
+
+fn slugify_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, ' ' | '-' | '_') && !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "custom_wallpaper".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create dir {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read dir {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::metadata(&sp).map_err(|e| format!("stat {}: {e}", sp.display()))?;
+        if meta.is_dir() {
+            copy_dir_recursive(&sp, &dp)?;
+        } else if meta.is_file() {
+            fs::copy(&sp, &dp)
+                .map_err(|e| format!("copy {} -> {}: {e}", sp.display(), dp.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_custom_target(base_root: &Path, stem: &str) -> PathBuf {
+    let slug = slugify_name(stem);
+    let mut cand = base_root.join(&slug);
+    let mut idx = 2u32;
+    while cand.exists() {
+        cand = base_root.join(format!("{slug}_{idx}"));
+        idx += 1;
+    }
+    cand
+}
+
+pub fn import_local_wallpaper(src: &Path) -> Result<WpeItem, String> {
+    import_local_wallpaper_into(src, &custom_wallpapers_dir())
+}
+
+fn import_local_wallpaper_into(src: &Path, dest_root: &Path) -> Result<WpeItem, String> {
+    if !src.exists() {
+        return Err(format!("path does not exist: {}", src.display()));
+    }
+    fs::create_dir_all(dest_root)
+        .map_err(|e| format!("failed to create {}: {e}", dest_root.display()))?;
+    if src.is_dir() {
+        if !src.join("project.json").is_file() {
+            return Err("selected directory does not contain project.json".to_string());
+        }
+        let stem = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom_wallpaper");
+        let dst = unique_custom_target(dest_root, stem);
+        copy_dir_recursive(src, &dst)?;
+        return parse_project_dir(&dst, WpeItemSource::Custom)
+            .ok_or_else(|| "imported project.json is invalid".to_string());
+    }
+    if !(is_supported_image(src) || is_supported_video(src)) {
+        return Err("unsupported file type (use mp4/webm/mkv/mov/avi/png/jpg/webp/gif or a folder with project.json)".to_string());
+    }
+    let stem = src
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallpaper");
+    let fname = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid filename")?;
+    let dst = unique_custom_target(dest_root, stem);
+    fs::create_dir_all(&dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let dst_media = dst.join(fname);
+    fs::copy(src, &dst_media).map_err(|e| format!("failed to copy media: {e}"))?;
+    let is_vid = is_supported_video(src);
+    let preview_name = if is_vid {
+        if find_in_path("ffmpeg").is_some() {
+            let pv = dst.join("preview.jpg");
+            let ok = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    "0.5",
+                    "-i",
+                    &dst_media.to_string_lossy(),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=640:-2",
+                    &pv.to_string_lossy(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok && pv.is_file() {
+                "preview.jpg".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        fname.to_string()
+    };
+    let proj = serde_json::json!({
+        "title": stem,
+        "type": if is_vid { "video" } else { "image" },
+        "file": fname,
+        "preview": preview_name,
+    });
+    fs::write(
+        dst.join("project.json"),
+        serde_json::to_vec_pretty(&proj).map_err(|e| format!("json error: {e}"))?,
+    )
+    .map_err(|e| format!("failed to write project.json: {e}"))?;
+    parse_project_dir(&dst, WpeItemSource::Custom)
+        .ok_or_else(|| "failed to read imported wallpaper".to_string())
+}
+
+pub fn pick_local_wallpaper_dialog() -> Result<Option<PathBuf>, String> {
+    let mut cmd = if find_in_path("zenity").is_some() {
+        let mut c = Command::new("zenity");
+        c.args([
+            "--file-selection",
+            "--title=Select wallpaper (video / image)",
+            "--file-filter=Wallpapers | *.mp4 *.webm *.mkv *.mov *.avi *.png *.jpg *.jpeg *.webp *.gif",
+            "--file-filter=All files | *",
+        ]);
+        c
+    } else if find_in_path("kdialog").is_some() {
+        let mut c = Command::new("kdialog");
+        c.args([
+            "--getopenfilename",
+            &home_dir().to_string_lossy(),
+            "*.mp4 *.webm *.mkv *.mov *.avi *.png *.jpg *.jpeg *.webp *.gif | Wallpapers",
+        ]);
+        c
+    } else {
+        return Err(
+            "neither 'zenity' nor 'kdialog' found; use `strawhat wallpaper import <path>`"
+                .to_string(),
+        );
+    };
+    cmd.env("XDG_SESSION_TYPE", "wayland")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(wd) = detect_wayland_display() {
+        cmd.env("WAYLAND_DISPLAY", wd);
+    }
+    if let Some(disp) = detect_x11_display() {
+        cmd.env("DISPLAY", disp);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("file picker failed: {e}"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if picked.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(picked)))
+    }
+}
+
+fn cache_patched_dir_for(id: &str) -> PathBuf {
+    let cache_base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache"));
+    cache_base.join("strawhat").join("wpe_patched").join(id)
+}
+
+fn is_within_dir(child: &Path, root: &Path) -> bool {
+    let Ok(c_child) = fs::canonicalize(child) else {
+        return false;
+    };
+    let Ok(c_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    c_child.starts_with(&c_root) && c_child != c_root
+}
+
+/// Deletes a Workshop or Custom wallpaper from disk (with root safety check) and clears caches.
+/// Returns `Ok(true)` if deleted from disk, or `Ok(false)` for Builtin items (caller hides them).
+pub fn delete_wallpaper_item(item: &WpeItem) -> Result<bool, String> {
+    let _ = fs::remove_file(hd_cache_path(&item.id));
+    let _ = fs::remove_dir_all(cache_patched_dir_for(&item.id));
+    if item.source == WpeItemSource::Builtin {
+        return Ok(false);
+    }
+    let mut allowed_roots = workshop_dirs();
+    allowed_roots.push(custom_wallpapers_dir());
+    delete_wallpaper_item_checked(item, &allowed_roots)
+}
+
+fn delete_wallpaper_item_checked(
+    item: &WpeItem,
+    allowed_roots: &[PathBuf],
+) -> Result<bool, String> {
+    if item.source == WpeItemSource::Builtin {
+        return Ok(false);
+    }
+    let safe = allowed_roots.iter().any(|r| is_within_dir(&item.dir, r));
+    if !safe {
+        return Err(format!(
+            "refusing to delete wallpaper outside managed folders: {}",
+            item.dir.display()
+        ));
+    }
+    if item.dir.is_dir() {
+        fs::remove_dir_all(&item.dir)
+            .map_err(|e| format!("failed to remove {}: {e}", item.dir.display()))?;
+    }
+    Ok(true)
+}
+
+pub fn is_on_battery() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let status_path = entry.path().join("status");
+        if let Ok(raw) = fs::read_to_string(status_path) {
+            if raw.trim().eq_ignore_ascii_case("discharging") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn parse_project_dir(dir: &Path, source: WpeItemSource) -> Option<WpeItem> {
     let proj_path = dir.join("project.json");
     if !proj_path.is_file() {
         return None;
@@ -885,6 +1325,7 @@ pub fn parse_project_dir(dir: &Path) -> Option<WpeItem> {
         dir: dir.to_path_buf(),
         title,
         kind,
+        source,
         preview_path,
         file_path,
         properties,
@@ -894,8 +1335,24 @@ pub fn parse_project_dir(dir: &Path) -> Option<WpeItem> {
 pub fn discover_workshop_items() -> Vec<WpeItem> {
     let mut items = Vec::new();
     let mut seen_ids = HashSet::new();
-    for ws_dir in workshop_dirs() {
-        let Ok(entries) = fs::read_dir(ws_dir) else {
+    let mut scan_roots: Vec<(PathBuf, WpeItemSource)> = Vec::new();
+    let custom_dir = custom_wallpapers_dir();
+    if custom_dir.is_dir() {
+        scan_roots.push((custom_dir, WpeItemSource::Custom));
+    }
+    for ws in workshop_dirs() {
+        scan_roots.push((ws, WpeItemSource::Workshop));
+    }
+    if let Some(install) = find_steam_wpe_install_dir() {
+        for sub in ["projects/defaultprojects", "projects/myprojects"] {
+            let p = install.join(sub);
+            if p.is_dir() {
+                scan_roots.push((p, WpeItemSource::Builtin));
+            }
+        }
+    }
+    for (root, source) in scan_roots {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -903,7 +1360,7 @@ pub fn discover_workshop_items() -> Vec<WpeItem> {
             if !p.is_dir() {
                 continue;
             }
-            if let Some(item) = parse_project_dir(&p) {
+            if let Some(item) = parse_project_dir(&p, source) {
                 if seen_ids.insert(item.id.clone()) {
                     items.push(item);
                 }
@@ -921,7 +1378,14 @@ pub fn find_item(id_or_path: &str) -> Option<WpeItem> {
     }
     let direct = PathBuf::from(trimmed);
     if direct.is_dir() {
-        if let Some(item) = parse_project_dir(&direct) {
+        let src = if is_within_dir(&direct, &custom_wallpapers_dir()) {
+            WpeItemSource::Custom
+        } else if workshop_dirs().iter().any(|w| is_within_dir(&direct, w)) {
+            WpeItemSource::Workshop
+        } else {
+            WpeItemSource::Builtin
+        };
+        if let Some(item) = parse_project_dir(&direct, src) {
             return Some(item);
         }
     } else if direct.is_file() && (is_supported_image(&direct) || is_supported_video(&direct)) {
@@ -944,6 +1408,7 @@ pub fn find_item(id_or_path: &str) -> Option<WpeItem> {
                 .unwrap_or("Wallpaper")
                 .to_string(),
             kind,
+            source: WpeItemSource::Custom,
             preview_path: if is_supported_image(&direct) {
                 Some(direct.clone())
             } else {
@@ -953,10 +1418,16 @@ pub fn find_item(id_or_path: &str) -> Option<WpeItem> {
             properties: Vec::new(),
         });
     }
+    let custom_cand = custom_wallpapers_dir().join(trimmed);
+    if custom_cand.is_dir() {
+        if let Some(item) = parse_project_dir(&custom_cand, WpeItemSource::Custom) {
+            return Some(item);
+        }
+    }
     for ws_dir in workshop_dirs() {
         let cand = ws_dir.join(trimmed);
         if cand.is_dir() {
-            if let Some(item) = parse_project_dir(&cand) {
+            if let Some(item) = parse_project_dir(&cand, WpeItemSource::Workshop) {
                 return Some(item);
             }
         }
@@ -965,7 +1436,7 @@ pub fn find_item(id_or_path: &str) -> Option<WpeItem> {
         for sub in ["projects/defaultprojects", "projects/myprojects"] {
             let cand = install.join(sub).join(trimmed);
             if cand.is_dir() {
-                if let Some(item) = parse_project_dir(&cand) {
+                if let Some(item) = parse_project_dir(&cand, WpeItemSource::Builtin) {
                     return Some(item);
                 }
             }
@@ -1554,18 +2025,48 @@ pub fn find_running_lwe_pids() -> Vec<i32> {
     pids
 }
 
+pub fn is_pid_alive(pid: u32) -> bool {
+    let Some(p) = rustix::process::Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    rustix::process::test_kill_process(p).is_ok()
+}
+
 pub fn is_running() -> bool {
     !find_running_lwe_pids().is_empty()
 }
 
+pub fn pause_process_group(pid: u32) -> bool {
+    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+    let Some(p) = Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    if kill_process_group(p, Signal::STOP).is_ok() {
+        return true;
+    }
+    kill_process(p, Signal::STOP).is_ok()
+}
+
+pub fn resume_process_group(pid: u32) -> bool {
+    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+    let Some(p) = Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    let ok = kill_process_group(p, Signal::CONT).is_ok();
+    kill_process(p, Signal::CONT).is_ok() || ok
+}
+
 pub fn stop_wallpaper() -> Result<(), String> {
-    use rustix::process::{kill_process, Pid, Signal};
+    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
     let pids = find_running_lwe_pids();
     if pids.is_empty() {
         return Ok(());
     }
     for &raw_pid in &pids {
         if let Some(pid) = Pid::from_raw(raw_pid) {
+            let _ = kill_process_group(pid, Signal::CONT);
+            let _ = kill_process(pid, Signal::CONT);
+            let _ = kill_process_group(pid, Signal::TERM);
             let _ = kill_process(pid, Signal::TERM);
         }
     }
@@ -1577,6 +2078,7 @@ pub fn stop_wallpaper() -> Result<(), String> {
     }
     for raw_pid in find_running_lwe_pids() {
         if let Some(pid) = Pid::from_raw(raw_pid) {
+            let _ = kill_process_group(pid, Signal::KILL);
             let _ = kill_process(pid, Signal::KILL);
         }
     }
@@ -1617,7 +2119,6 @@ pub fn build_lwe_args(
     volume: u32,
     silent: bool,
     scaling: &str,
-    pause_on_fullscreen: bool,
     props: &BTreeMap<String, String>,
     extra_args: &[String],
     assets_dir: Option<&Path>,
@@ -1638,9 +2139,8 @@ pub fn build_lwe_args(
         args.push(volume.clamp(0, 100).to_string());
     }
     let norm_scaling = normalize_wpe_scaling(scaling);
-    if !pause_on_fullscreen {
-        args.push("--no-fullscreen-pause".to_string());
-    }
+    // Strawhat natively enforces fullscreen/maximized/focused/battery rules uniformly across scene/video/web.
+    args.push("--no-fullscreen-pause".to_string());
     for (k, v) in props {
         if !k.trim().is_empty() && !is_internal_we_prop_key(k) {
             args.push("--set-property".to_string());
@@ -1693,7 +2193,6 @@ pub fn apply_wallpaper_plan(
     volume: u32,
     silent: bool,
     scaling: &str,
-    pause_on_fullscreen: bool,
     props: &BTreeMap<String, String>,
     extra_args: &[String],
 ) -> Result<u32, String> {
@@ -1716,7 +2215,6 @@ pub fn apply_wallpaper_plan(
         volume,
         silent,
         scaling,
-        pause_on_fullscreen,
         props,
         extra_args,
         assets.as_deref(),
@@ -1869,10 +2367,17 @@ mod tests {
                 "file": "scene.mp4",
                 "general": {
                     "properties": {
-                        "rain": { "type": "bool", "text": "Rain", "value": true },
-                        "speed": { "type": "slider", "text": "Speed", "value": 1.5, "min": 0.5, "max": 3.0, "step": 0.5 },
-                        "theme": { "type": "combo", "text": "Theme", "value": "dark", "options": [{"label":"Dark","value":"dark"},{"label":"Neon","value":"neon"}] },
-                        "header": { "type": "group", "text": "Section" }
+                        "rain": { "type": "bool", "text": "<b>Rain</b>", "value": true, "order": 2 },
+                        "speed": { "type": "slider", "text": "Speed", "value": 1.5, "min": 0.5, "max": 3.0, "step": 0.5, "order": 1 },
+                        "theme": { "type": "combo", "text": "Theme", "value": "dark", "order": 3, "options": [{"label":"<span>Dark</span>","value":"dark"},{"label":"Neon","value":"neon"}] },
+                        "schemecolor": { "type": "color", "text": "ui_browse_properties_scheme_color", "value": "0 0 0", "order": 4 },
+                        "header": { "type": "group", "text": "Section" },
+                        "divider": { "type": "text", "text": "<p>____</p>" },
+                        "bg_img": { "type": "image" },
+                        "tex": { "type": "scenetexture", "value": "" },
+                        "custom_file": { "type": "file", "value": "" },
+                        "custom_dir": { "type": "directory", "value": "" },
+                        "note": { "type": "text", "text": "Caption", "value": "hi", "order": 5 }
                     }
                 }
             }"#,
@@ -1881,16 +2386,39 @@ mod tests {
         fs::write(dir.join("preview.jpg"), b"jpg").unwrap();
         fs::write(dir.join("scene.mp4"), b"mp4").unwrap();
 
-        let item = parse_project_dir(&dir).unwrap();
+        let item = parse_project_dir(&dir, WpeItemSource::Workshop).unwrap();
         assert_eq!(item.title, "Cyber Rain");
         assert_eq!(item.kind, "video");
         assert_eq!(item.preview_path, Some(dir.join("preview.jpg")));
         assert_eq!(item.file_path, Some(dir.join("scene.mp4")));
-        assert_eq!(item.properties.len(), 3);
-        assert_eq!(item.properties[0].key, "rain");
-        assert_eq!(item.properties[0].kind, WpePropertyKind::Bool);
-        assert_eq!(item.properties[1].key, "speed");
-        assert_eq!(item.properties[1].kind, WpePropertyKind::Slider);
+        assert_eq!(item.properties.len(), 5);
+        assert_eq!(item.properties[0].key, "speed");
+        assert_eq!(item.properties[0].kind, WpePropertyKind::Slider);
+        assert_eq!(item.properties[0].min, Some(0.5));
+        assert_eq!(item.properties[0].max, Some(3.0));
+        assert_eq!(item.properties[0].step, Some(0.5));
+        assert_eq!(item.properties[1].key, "rain");
+        assert_eq!(item.properties[1].kind, WpePropertyKind::Bool);
+        assert_eq!(item.properties[1].label, "Rain");
+        assert_eq!(item.properties[2].key, "theme");
+        assert_eq!(item.properties[2].kind, WpePropertyKind::Combo);
+        assert_eq!(
+            item.properties[2].options,
+            vec![
+                ("Dark".to_string(), "dark".to_string()),
+                ("Neon".to_string(), "neon".to_string())
+            ]
+        );
+        assert_eq!(item.properties[3].key, "schemecolor");
+        assert_eq!(item.properties[3].label, "Scheme Color");
+        assert_eq!(item.properties[4].key, "note");
+
+        assert_eq!(parse_color_rgb("1.0 0.5 0.0"), Some((255, 128, 0)));
+        assert_eq!(parse_color_rgb("0 0 1 0.5"), Some((0, 0, 255)));
+        assert_eq!(parse_color_rgb("#ff8000"), Some((255, 128, 0)));
+        assert_eq!(parse_color_rgb("#0f8"), Some((0, 255, 136)));
+        assert_eq!(parse_color_rgb("invalid"), None);
+        assert_eq!(format_color_float(255, 0, 128), "1.0000 0.0000 0.5020");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1916,7 +2444,6 @@ mod tests {
             40,
             false,
             "contain",
-            false,
             &props,
             &extra,
             Some(Path::new("/steam/wpe/assets")),
@@ -1958,7 +2485,6 @@ mod tests {
             50,
             true,
             "fill",
-            true,
             &BTreeMap::new(),
             &[],
             None,
@@ -1969,6 +2495,7 @@ mod tests {
                 "--fps",
                 "30",
                 "--silent",
+                "--no-fullscreen-pause",
                 "--bg",
                 "333",
                 "--scaling",
@@ -2171,7 +2698,6 @@ mod tests {
             50,
             false,
             "fill",
-            true,
             &mixed_props,
             &[],
             None,
@@ -2298,7 +2824,6 @@ mod tests {
             50,
             true,
             "fill",
-            true,
             &BTreeMap::new(),
             &[],
             None,
@@ -2316,7 +2841,6 @@ mod tests {
             50,
             true,
             "fill",
-            true,
             &BTreeMap::new(),
             &["--enable-gpu".to_string()],
             None,
@@ -2342,7 +2866,6 @@ mod tests {
             50,
             true,
             "fill",
-            true,
             &BTreeMap::new(),
             &[],
             None,
@@ -2351,5 +2874,50 @@ mod tests {
 
         let _ = fs::remove_dir_all(&web_dir);
         let _ = fs::remove_dir_all(&vid_dir);
+    }
+
+    #[test]
+    fn imports_and_deletes_custom_and_hides_builtin_wallpaper() {
+        let root = env::temp_dir().join(format!("strawhat-wpe-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let custom_root = root.join("custom");
+        let src_dir = root.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let img = src_dir.join("My Cool Wall.png");
+        fs::write(&img, b"fake-png").unwrap();
+
+        let imported = import_local_wallpaper_into(&img, &custom_root).unwrap();
+        assert_eq!(imported.source, WpeItemSource::Custom);
+        assert_eq!(imported.kind, "image");
+        assert!(imported.dir.join("project.json").is_file());
+        assert!(imported.dir.join("My Cool Wall.png").is_file());
+
+        let deleted =
+            delete_wallpaper_item_checked(&imported, std::slice::from_ref(&custom_root)).unwrap();
+        assert!(deleted);
+        assert!(!imported.dir.exists());
+
+        // Builtin item is never deleted from disk
+        let builtin_dir = root.join("builtin_item");
+        fs::create_dir_all(&builtin_dir).unwrap();
+        fs::write(
+            builtin_dir.join("project.json"),
+            r#"{"title":"Default","type":"scene"}"#,
+        )
+        .unwrap();
+        let builtin = parse_project_dir(&builtin_dir, WpeItemSource::Builtin).unwrap();
+        let b_del = delete_wallpaper_item_checked(&builtin, &[custom_root]).unwrap();
+        assert!(!b_del);
+        assert!(builtin_dir.exists());
+
+        // Safety check rejects deleting directory outside allowed roots
+        let outside = WpeItem {
+            source: WpeItemSource::Custom,
+            ..builtin
+        };
+        assert!(delete_wallpaper_item_checked(&outside, &[root.join("other")]).is_err());
+        assert!(builtin_dir.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

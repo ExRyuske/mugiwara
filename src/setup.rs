@@ -153,8 +153,8 @@ hl.config({{
             enabled = true,
             window_gap = 10,
             monitor_gap = 10,
-            border_overlap = false,
-            respect_gaps = true,
+            border_overlap = true,
+            respect_gaps = false,
         }},
     }},
     input = {{
@@ -533,6 +533,8 @@ mod tests {
         assert!(lua.contains("window close-id %WIN%"));
         assert!(lua.contains("window maximize-id %WIN%"));
         assert!(lua.contains("window minimize-id %WIN%"));
+        assert!(lua.contains("respect_gaps = false"));
+        assert!(lua.contains("border_overlap = true"));
         assert!(lua.contains("allow_new_top_layers_over_existing_fullscreen = true"));
         assert!(lua.contains("float_switch_override_focus = 1"));
         assert!(lua.contains("mouse_refocus = true"));

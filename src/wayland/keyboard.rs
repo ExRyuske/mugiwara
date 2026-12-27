@@ -115,6 +115,14 @@ impl KeyboardState {
         }
     }
 
+    pub fn is_ctrl_down(&self) -> bool {
+        self.components.mods.contains(ModifierMask::CONTROL)
+    }
+
+    pub fn is_shift_down(&self) -> bool {
+        self.components.mods.contains(ModifierMask::SHIFT)
+    }
+
     pub fn record_shortcut(
         &mut self,
         evdev_code: u32,

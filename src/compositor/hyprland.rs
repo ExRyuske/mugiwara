@@ -155,8 +155,8 @@ impl HyprlandBackend {
                 self.socket_path.display()
             )
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
         stream
             .write_all(cmd.as_bytes())
             .map_err(|e| format!("write Hyprland cmd: {e}"))?;

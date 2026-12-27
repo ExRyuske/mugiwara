@@ -276,6 +276,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         }
                     }
                     ActiveMode::Settings(st) => {
+                        st.wpe_dragging_slider = None;
                         if st.hover.take().is_some() {
                             state.needs_redraw = true;
                         }
@@ -295,7 +296,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                 if state.pointer_surface == PointerSurface::Dock {
                     state.dock_hovered = false;
                     if state.dock_state.set_hover(None) {
-                        state.render_dock(qh);
+                        state.dock_anim_cache = None;
+                        state.dock_needs_render = true;
                     }
                     state.dock_schedule_hide();
                 }
@@ -466,17 +468,69 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                         state.set_cursor_shape(shape);
                     }
                     ActiveMode::Settings(st) => {
-                        let hov = st.hit_test(px, py);
-                        if st.hover != hov {
-                            st.hover = hov.clone();
-                            state.needs_redraw = true;
-                        }
-                        let shape = if hov.is_some() {
-                            wp_cursor_shape_device_v1::Shape::Pointer
+                        if let Some(drag) = st.wpe_dragging_slider.clone() {
+                            match drag {
+                                crate::ui::settings::WpeSliderDrag::Volume { rect } => {
+                                    let pct = crate::ui::settings::slider_value_at_x(
+                                        px, rect, 0.0, 100.0, 1.0,
+                                    )
+                                    .round() as u32;
+                                    if state.config.wallpaper_engine.volume != pct
+                                        || state.config.wallpaper_engine.silent
+                                    {
+                                        state.config.wallpaper_engine.volume = pct;
+                                        state.config.wallpaper_engine.silent = pct == 0;
+                                        state.schedule_wpe_apply_debounced(180);
+                                        state.needs_redraw = true;
+                                    }
+                                }
+                                crate::ui::settings::WpeSliderDrag::Prop {
+                                    key,
+                                    rect,
+                                    min,
+                                    max,
+                                    step,
+                                } => {
+                                    let val = crate::ui::settings::slider_value_at_x(
+                                        px, rect, min, max, step,
+                                    );
+                                    let val_str = crate::ui::settings::format_slider_val(val, step);
+                                    let bg = st.current_bg_for_target(&state.config).to_string();
+                                    if !bg.is_empty() {
+                                        let entry = state
+                                            .config
+                                            .wallpaper_engine
+                                            .properties
+                                            .entry(bg)
+                                            .or_default();
+                                        if entry.get(&key).map(String::as_str) != Some(&val_str) {
+                                            entry.insert(key, val_str);
+                                            state.schedule_wpe_apply_debounced(180);
+                                            state.needs_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                            state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Pointer);
                         } else {
-                            wp_cursor_shape_device_v1::Shape::Default
-                        };
-                        state.set_cursor_shape(shape);
+                            let hov = st.hit_test(px, py);
+                            if st.hover != hov {
+                                st.hover = hov.clone();
+                                state.needs_redraw = true;
+                            }
+                            let shape = if matches!(
+                                hov,
+                                Some(SettingsHit::WpeSearchBox)
+                                    | Some(SettingsHit::WpePropTextEdit(_))
+                            ) {
+                                wp_cursor_shape_device_v1::Shape::Text
+                            } else if hov.is_some() {
+                                wp_cursor_shape_device_v1::Shape::Pointer
+                            } else {
+                                wp_cursor_shape_device_v1::Shape::Default
+                            };
+                            state.set_cursor_shape(shape);
+                        }
                     }
                     ActiveMode::None => {}
                 }
@@ -804,6 +858,7 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
             }
             ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 entry.app_id = app_id;
+                state.dock_dirty = true;
             }
             ext_foreign_toplevel_handle_v1::Event::Closed => {
                 let closed_id = entry.identifier.clone();
@@ -812,11 +867,11 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
                 if !closed_id.is_empty() {
                     state.on_window_closed_external(&closed_id);
                 }
+                state.dock_dirty = true;
             }
             _ => {}
         }
         state.ext_toplevels.retain(|e| !e.closed);
-        state.dock_dirty = true;
     }
 }
 

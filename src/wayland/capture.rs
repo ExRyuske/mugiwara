@@ -81,6 +81,112 @@ pub fn convert_shm_to_pixmap(
     Some(pixmap)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn convert_shm_to_pixmap_scaled(
+    data: &[u8],
+    src_w: u32,
+    src_h: u32,
+    stride: u32,
+    format: wl_shm::Format,
+    transform: wl_output::Transform,
+    max_w: u32,
+    max_h: u32,
+) -> Option<Pixmap> {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let min_len = (stride as usize).checked_mul(src_h as usize)?;
+    if data.len() < min_len {
+        return None;
+    }
+    let swap_wh = matches!(
+        transform,
+        wl_output::Transform::_90
+            | wl_output::Transform::_270
+            | wl_output::Transform::Flipped90
+            | wl_output::Transform::Flipped270
+    );
+    let (rot_w, rot_h) = if swap_wh {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    if rot_w <= max_w && rot_h <= max_h {
+        return convert_shm_to_pixmap(data, src_w, src_h, stride, format, transform);
+    }
+
+    let scale = (max_w as f32 / rot_w as f32).min(max_h as f32 / rot_h as f32);
+    let dst_w = ((rot_w as f32 * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((rot_h as f32 * scale).round() as u32).clamp(1, max_h);
+    let mut pixmap = Pixmap::new(dst_w, dst_h)?;
+    let out = pixmap.data_mut();
+    let stride_u = stride as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let rw = rot_w as usize;
+    let rh = rot_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    let step_x = (((rw as u64) << 16) / dw as u64).max(1);
+    let step_y = (((rh as u64) << 16) / dh as u64).max(1);
+    let is_bgr = matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888);
+    let is_rgb = matches!(format, wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888);
+    if !is_bgr && !is_rgb {
+        return None;
+    }
+    let has_alpha = matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Abgr8888);
+
+    let rx_map: Vec<usize> = (0..dw)
+        .map(|dx| (((dx as u64 * step_x + (step_x >> 1)) >> 16) as usize).min(rw - 1))
+        .collect();
+
+    for dy in 0..dh {
+        let ry = (((dy as u64 * step_y + (step_y >> 1)) >> 16) as usize).min(rh - 1);
+        let d_row = dy * dw * 4;
+        for (dx, &rx) in rx_map.iter().enumerate() {
+            let (sx, sy) = inverse_map_transform(rx, ry, sw, sh, transform);
+            let off = sy * stride_u + sx * 4;
+            let p = &data[off..off + 4];
+            let (r, g, b, a) = if is_bgr {
+                (p[2], p[1], p[0], if has_alpha { p[3] } else { 255 })
+            } else {
+                (p[0], p[1], p[2], if has_alpha { p[3] } else { 255 })
+            };
+            let (pr, pg, pb) = if a == 255 {
+                (r, g, b)
+            } else {
+                (r.min(a), g.min(a), b.min(a))
+            };
+            let di = d_row + dx * 4;
+            out[di] = pr;
+            out[di + 1] = pg;
+            out[di + 2] = pb;
+            out[di + 3] = a;
+        }
+    }
+    Some(pixmap)
+}
+
+fn inverse_map_transform(
+    dx: usize,
+    dy: usize,
+    sw: usize,
+    sh: usize,
+    t: wl_output::Transform,
+) -> (usize, usize) {
+    match t {
+        wl_output::Transform::_90 => (dy, sh - 1 - dx),
+        wl_output::Transform::_180 => (sw - 1 - dx, sh - 1 - dy),
+        wl_output::Transform::_270 => (sw - 1 - dy, dx),
+        wl_output::Transform::Flipped => (sw - 1 - dx, dy),
+        wl_output::Transform::Flipped90 => (dy, dx),
+        wl_output::Transform::Flipped180 => (dx, sh - 1 - dy),
+        wl_output::Transform::Flipped270 => (sw - 1 - dy, sh - 1 - dx),
+        _ => (dx, dy),
+    }
+}
+
 fn map_transform(
     x: usize,
     y: usize,
@@ -276,5 +382,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pm2.data()[0..4], [30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn converts_and_downscales_in_single_pass() {
+        let sw = 16usize;
+        let sh = 8usize;
+        let mut buf = vec![0u8; sw * sh * 4];
+        for y in 0..sh {
+            for x in 0..sw {
+                let off = (y * sw + x) * 4;
+                // XRGB8888 (LE: B, G, R, X)
+                buf[off] = if y >= sh / 2 { 255 } else { 0 };
+                buf[off + 1] = 0;
+                buf[off + 2] = if x >= sw / 2 { 255 } else { 0 };
+                buf[off + 3] = 0;
+            }
+        }
+        let pm = convert_shm_to_pixmap_scaled(
+            &buf,
+            sw as u32,
+            sh as u32,
+            (sw * 4) as u32,
+            wl_shm::Format::Xrgb8888,
+            wl_output::Transform::Normal,
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!((pm.width(), pm.height()), (4, 2));
+        // Top-left dark, top-right red, bottom-left blue, bottom-right magenta
+        assert_eq!(pm.data()[0..4], [0, 0, 0, 255]);
+        assert_eq!(pm.data()[3 * 4..3 * 4 + 4], [255, 0, 0, 255]);
+        assert_eq!(pm.data()[4 * 4..4 * 4 + 4], [0, 0, 255, 255]);
+        assert_eq!(pm.data()[7 * 4..7 * 4 + 4], [255, 0, 255, 255]);
+
+        let pm90 = convert_shm_to_pixmap_scaled(
+            &buf,
+            sw as u32,
+            sh as u32,
+            (sw * 4) as u32,
+            wl_shm::Format::Xrgb8888,
+            wl_output::Transform::_90,
+            4,
+            4,
+        )
+        .unwrap();
+        assert_eq!((pm90.width(), pm90.height()), (2, 4));
     }
 }

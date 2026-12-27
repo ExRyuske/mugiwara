@@ -248,9 +248,14 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 "scaling": cfg.wallpaper_engine.scaling,
                 "fps": cfg.wallpaper_engine.fps,
                 "silent": cfg.wallpaper_engine.silent,
-                "pause_on_fullscreen": cfg.wallpaper_engine.pause_on_fullscreen,
-                "sync_steam_ui": cfg.wallpaper_engine.sync_steam_ui,
-                "workshop_items": wallpaper_engine::discover_workshop_items().len(),
+                "on_fullscreen": cfg.wallpaper_engine.on_fullscreen,
+                "on_maximized": cfg.wallpaper_engine.on_maximized,
+                "on_other_focused": cfg.wallpaper_engine.on_other_focused,
+                "on_battery": cfg.wallpaper_engine.on_battery,
+                "workshop_items": wallpaper_engine::discover_workshop_items()
+                    .into_iter()
+                    .filter(|it| !cfg.wallpaper_engine.hidden.contains(&it.id))
+                    .count(),
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
             Ok(())
@@ -300,11 +305,74 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 cfg.wallpaper_engine.volume,
                 cfg.wallpaper_engine.silent,
                 &cfg.wallpaper_engine.scaling,
-                cfg.wallpaper_engine.pause_on_fullscreen,
                 &props,
                 &cfg.wallpaper_engine.extra_args,
             )?;
             println!("Applied wallpaper {bg} via linux-wallpaperengine (pid {pid})");
+            Ok(())
+        }
+        "import" => {
+            let path = args
+                .get(1)
+                .ok_or("usage: strawhat wallpaper import <file|dir>")?;
+            let item = wallpaper_engine::import_local_wallpaper(std::path::Path::new(path))?;
+            let mut cfg = Config::load();
+            cfg.wallpaper_engine.enabled = true;
+            cfg.wallpaper_engine.bg = item.id.clone();
+            cfg.wallpaper_engine.monitors.clear();
+            cfg.wallpaper_engine.hidden.retain(|h| h != &item.id);
+            cfg.save()?;
+            let _ = send_command(&IpcCommand::WallpaperReload);
+            println!("Imported wallpaper '{}' ({})", item.title, item.id);
+            Ok(())
+        }
+        "remove" | "delete" => {
+            if args.len() < 2 {
+                return Err("usage: strawhat wallpaper remove <id>...".to_string());
+            }
+            let mut cfg = Config::load();
+            let mut changed = false;
+            let mut errors = Vec::new();
+            for raw_id in &args[1..] {
+                let Some(item) = wallpaper_engine::find_item(raw_id) else {
+                    errors.push(format!("wallpaper not found: {raw_id}"));
+                    continue;
+                };
+                match wallpaper_engine::delete_wallpaper_item(&item) {
+                    Ok(deleted_on_disk) => {
+                        if !deleted_on_disk && !cfg.wallpaper_engine.hidden.contains(&item.id) {
+                            cfg.wallpaper_engine.hidden.push(item.id.clone());
+                        }
+                        if cfg.wallpaper_engine.bg == item.id {
+                            cfg.wallpaper_engine.bg.clear();
+                            cfg.wallpaper_engine.enabled = false;
+                        }
+                        cfg.wallpaper_engine.monitors.retain(|_, v| v != &item.id);
+                        cfg.wallpaper_engine.properties.remove(&item.id);
+                        changed = true;
+                        if deleted_on_disk {
+                            println!("Deleted wallpaper '{}' ({})", item.title, item.id);
+                        } else {
+                            println!("Hidden built-in wallpaper '{}' ({})", item.title, item.id);
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", item.id)),
+                }
+            }
+            if changed {
+                cfg.save()?;
+                let _ = send_command(&IpcCommand::WallpaperReload);
+            }
+            if errors.is_empty() {
+                Ok(())
+            } else {
+                Err(errors.join("; "))
+            }
+        }
+        "workshop" => {
+            let item_id = args.get(1).map(String::as_str);
+            wallpaper_engine::open_steam_workshop(item_id)?;
+            println!("Opened Steam Wallpaper Engine Workshop.");
             Ok(())
         }
         "props" => {
@@ -315,7 +383,25 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 println!("No configurable properties for '{}'.", item.title);
             } else {
                 for p in item.properties {
-                    println!("{}\t{:?}\t{}\tdefault={}", p.key, p.kind, p.label, p.value);
+                    let mut extra = String::new();
+                    if let (Some(mn), Some(mx)) = (p.min, p.max) {
+                        extra.push_str(&format!("\trange={mn}..{mx}"));
+                        if let Some(st) = p.step {
+                            extra.push_str(&format!("/{st}"));
+                        }
+                    }
+                    if !p.options.is_empty() {
+                        let opts: Vec<String> = p
+                            .options
+                            .iter()
+                            .map(|(l, v)| format!("{l}={v}"))
+                            .collect();
+                        extra.push_str(&format!("\toptions=[{}]", opts.join(", ")));
+                    }
+                    println!(
+                        "{}\t{:?}\t{}\tdefault={}{extra}",
+                        p.key, p.kind, p.label, p.value
+                    );
                 }
             }
             Ok(())
@@ -352,7 +438,11 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 cfg.wallpaper_engine.silent = silent;
             }
             if let Some(pfs) = state.pause_on_fullscreen {
-                cfg.wallpaper_engine.pause_on_fullscreen = pfs;
+                cfg.wallpaper_engine.on_fullscreen = if pfs {
+                    config::WpePlaybackAction::Pause
+                } else {
+                    config::WpePlaybackAction::KeepRunning
+                };
             }
             if let Some(scaling) = state.scaling {
                 cfg.wallpaper_engine.scaling = scaling;
@@ -376,7 +466,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "usage: strawhat wallpaper <list|set <id|path> [--monitor M]|stop|status|sync|ui|install-engine|props <id>> (got '{other}')"
+            "usage: strawhat wallpaper <list|set <id|path> [--monitor M]|import <path>|remove <id>...|workshop [id]|stop|status|sync|ui|install-engine|props <id>> (got '{other}')"
         )),
     }
 }
@@ -418,7 +508,7 @@ USAGE:
     strawhat ocr-full                        Run multilingual OCR on full screen
     strawhat ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
     strawhat ocr-worker <png> [langs]        Internal subprocess OCR runner
-    strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine natively
+    strawhat wallpaper <list|set|import|remove|workshop|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine natively
     strawhat status                          Show daemon status & active protocols
     strawhat setup [--apply] [--mode floating|tiling]
     strawhat quit                            Stop running daemon

@@ -213,6 +213,7 @@ pub struct OverviewState {
     pub app_grid_view_h: f32,
     pub anim_progress: f32,
     pub caret_visible: bool,
+    pub last_search_rect: Option<RectF>,
     pub hit_regions: Vec<(RectF, HitTarget)>,
     pub dock: DockState,
     windows_rev: u64,
@@ -288,6 +289,7 @@ impl OverviewState {
             app_grid_view_h: 400.0,
             anim_progress: 0.0,
             caret_visible: true,
+            last_search_rect: None,
             hit_regions: Vec::new(),
             dock: DockState::new(),
             windows_rev: 0,
@@ -380,6 +382,7 @@ impl OverviewState {
             app_grid_view_h: 400.0,
             anim_progress: 0.0,
             caret_visible: true,
+            last_search_rect: None,
             hit_regions: Vec::new(),
             dock: DockState::new(),
             windows_rev: 0,
@@ -972,6 +975,7 @@ impl OverviewState {
         }
 
         // 3. Top Search Bar (drawn after body so it stays crisp and wins hit-testing)
+        self.last_search_rect = Some(search_rect);
         self.render_search_bar(pixmap, search_rect, s, ease, text);
 
         // 4. Integrated Bottom macOS/GNOME Dock (drawn last so tooltips/icons stay on top)
@@ -1001,6 +1005,44 @@ impl OverviewState {
 
         // 7. Floating dragged app preview
         self.render_dragged_app_preview(pixmap, s, text, icons, apps);
+    }
+
+    pub fn render_search_bar_only(
+        &mut self,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        text: &mut TextRenderer,
+    ) -> Option<RectF> {
+        let sr = self.last_search_rect?;
+        let pw = pixmap.width() as i32;
+        let ph = pixmap.height() as i32;
+        let pad = (12.0 * scale.max(1.0)).ceil() as i32;
+        let x0 = (sr.x.floor() as i32 - pad).max(0);
+        let y0 = (sr.y.floor() as i32 - pad).max(0);
+        let x1 = ((sr.x + sr.w).ceil() as i32 + pad).min(pw);
+        let y1 = ((sr.y + sr.h).ceil() as i32 + pad).min(ph);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        if let Some(bg) = &self.cached_bg {
+            if bg.width() == pixmap.width() && bg.height() == pixmap.height() {
+                let stride = pixmap.width() as usize * 4;
+                let row_bytes = (x1 - x0) as usize * 4;
+                let src = bg.data();
+                let dst = pixmap.data_mut();
+                for row in y0 as usize..y1 as usize {
+                    let off = row * stride + x0 as usize * 4;
+                    dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+                }
+            }
+        }
+        self.render_search_bar(pixmap, sr, scale.max(1.0), 1.0, text);
+        Some(RectF {
+            x: x0 as f32,
+            y: y0 as f32,
+            w: (x1 - x0) as f32,
+            h: (y1 - y0) as f32,
+        })
     }
 
     fn ensure_bg_cache(&mut self, pw: u32, ph: u32) {

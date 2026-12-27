@@ -407,20 +407,27 @@ impl AppState {
         }
 
         let mut any_updated = false;
+        let target_is_switcher = matches!(self.active_mode, ActiveMode::Switcher(_));
+        let (max_w, max_h) = if target_is_switcher {
+            (480, 320)
+        } else {
+            (640, 400)
+        };
         for (id, ident) in finished {
             self.async_cap_map.remove(&id);
             if let Some(job) = self.ext_caps.remove(&id) {
                 if job.ready {
                     if let Some(buf) = &job.shm_buf {
-                        if let Some(pm) = convert_shm_to_pixmap(
+                        if let Some(scaled) = convert_shm_to_pixmap_scaled(
                             buf.data(),
                             buf.width,
                             buf.height,
                             buf.stride,
                             buf.format,
                             job.transform,
+                            max_w,
+                            max_h,
                         ) {
-                            let scaled = crate::ui::draw::downscale_to_max_dim(&pm, 640, 400);
                             let matched_ext = self
                                 .ext_toplevels
                                 .iter()
@@ -448,7 +455,7 @@ impl AppState {
                                         }
                                     }
                                     if ov_changed {
-                                        ov.invalidate_stage();
+                                        self.pending_stage_refresh = true;
                                     }
                                 }
                                 ActiveMode::Switcher(sw) => {
@@ -463,10 +470,7 @@ impl AppState {
                                                 })
                                                 .unwrap_or(false);
                                         if hit {
-                                            let sw_pm = crate::ui::draw::downscale_to_max_dim(
-                                                &scaled, 480, 320,
-                                            );
-                                            w.thumbnail = Some(sw_pm);
+                                            w.thumbnail = Some(scaled.clone());
                                             self.thumb_cache
                                                 .insert(w.info.id.clone(), scaled.clone());
                                             any_updated = true;
@@ -486,10 +490,27 @@ impl AppState {
                 job._source.destroy();
             }
         }
-        if self.async_cap_map.is_empty() {
+        let all_finished = self.async_cap_map.is_empty();
+        if all_finished {
             self.async_cap_deadline = None;
         }
-        if any_updated {
+        let flush_stage = self.pending_stage_refresh
+            && (all_finished
+                || self.anim_start.is_none()
+                || self
+                    .last_stage_flush
+                    .map(|t| t.elapsed() >= Duration::from_millis(120))
+                    .unwrap_or(true));
+        if flush_stage {
+            self.pending_stage_refresh = false;
+            self.last_stage_flush = Some(Instant::now());
+            if let ActiveMode::Overview(ov) = &mut self.active_mode {
+                ov.invalidate_stage();
+                self.overlay_full_damage = true;
+                self.needs_redraw = true;
+            }
+        } else if any_updated && target_is_switcher {
+            self.overlay_full_damage = true;
             self.needs_redraw = true;
         }
     }

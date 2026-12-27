@@ -204,6 +204,14 @@ impl ShortcutsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WpePlaybackAction {
+    KeepRunning,
+    Pause,
+    Stop,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct WallpaperEngineConfig {
@@ -213,8 +221,11 @@ pub struct WallpaperEngineConfig {
     pub volume: u32,
     pub silent: bool,
     pub scaling: String,
-    pub pause_on_fullscreen: bool,
-    pub sync_steam_ui: bool,
+    pub on_fullscreen: WpePlaybackAction,
+    pub on_maximized: WpePlaybackAction,
+    pub on_other_focused: WpePlaybackAction,
+    pub on_battery: WpePlaybackAction,
+    pub hidden: Vec<String>,
     pub properties: BTreeMap<String, BTreeMap<String, String>>,
     pub monitors: BTreeMap<String, String>,
     pub extra_args: Vec<String>,
@@ -229,8 +240,11 @@ impl Default for WallpaperEngineConfig {
             volume: 50,
             silent: true,
             scaling: "fill".to_string(),
-            pause_on_fullscreen: true,
-            sync_steam_ui: true,
+            on_fullscreen: WpePlaybackAction::Pause,
+            on_maximized: WpePlaybackAction::Pause,
+            on_other_focused: WpePlaybackAction::KeepRunning,
+            on_battery: WpePlaybackAction::Pause,
+            hidden: Vec::new(),
             properties: BTreeMap::new(),
             monitors: BTreeMap::new(),
             extra_args: Vec::new(),
@@ -287,7 +301,7 @@ impl Default for Config {
             window_titlebar: true,
             csd_skip_classes: Vec::new(),
             wallpaper_path: None,
-            snap_gap: 4,
+            snap_gap: 0,
             ocr_langs: "auto".to_string(),
             dock_enabled: true,
             dock_autohide: true,
@@ -735,6 +749,15 @@ mod tests {
         assert!(cfg.zoom_max >= 2.0);
         assert!(cfg.show_notifications);
         assert!(cfg.dock_autohide);
+        assert_eq!(cfg.snap_gap, 0);
+        assert_eq!(cfg.wallpaper_engine.on_fullscreen, WpePlaybackAction::Pause);
+        assert_eq!(cfg.wallpaper_engine.on_maximized, WpePlaybackAction::Pause);
+        assert_eq!(
+            cfg.wallpaper_engine.on_other_focused,
+            WpePlaybackAction::KeepRunning
+        );
+        assert_eq!(cfg.wallpaper_engine.on_battery, WpePlaybackAction::Pause);
+        assert!(cfg.wallpaper_engine.hidden.is_empty());
     }
 
     #[test]
@@ -854,11 +877,13 @@ mod tests {
             r#"{
                 "animation_ms": 180,
                 "unknown_section": {"foo": true},
+                "wallpaper_engine": {"sync_steam_ui": true, "pause_on_fullscreen": false, "on_fullscreen": "stop"},
                 "shortcuts": {"unknown_shortcut": "CTRL + Q", "close_window": "SUPER + W"}
             }"#,
         )
         .unwrap();
         assert_eq!(cfg.animation_ms, 180);
         assert_eq!(cfg.shortcuts.close_window, "SUPER + W");
+        assert_eq!(cfg.wallpaper_engine.on_fullscreen, WpePlaybackAction::Stop);
     }
 }
