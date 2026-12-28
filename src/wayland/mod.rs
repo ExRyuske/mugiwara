@@ -164,6 +164,7 @@ struct AppState {
     dock_anim_start: Option<Instant>,
     dock_hide_at: Option<Instant>,
     dock_hovered: bool,
+    dock_over_fullscreen: bool,
     dock_needs_render: bool,
     dock_drag_suppressed: bool,
     dock_anim_cache: Option<Pixmap>,
@@ -306,6 +307,7 @@ impl AppState {
             dock_anim_start: None,
             dock_hide_at: None,
             dock_hovered: false,
+            dock_over_fullscreen: false,
             dock_needs_render: false,
             dock_drag_suppressed: false,
             dock_anim_cache: None,
@@ -3551,7 +3553,7 @@ impl AppState {
                     self.dock_drag_suppressed = true;
                     self.dock_hide_at = None;
                     self.dock_state.close_context_menu();
-                    if self.config.dock_autohide {
+                    if self.dock_effective_autohide() {
                         self.dock_anim_start = None;
                         self.dock_progress = 0.0;
                         self.dock_target = 0.0;
@@ -3971,7 +3973,7 @@ fn event_loop(
         if let Some(hide_at) = state.dock_hide_at {
             if Instant::now() >= hide_at {
                 state.dock_hide_at = None;
-                if !state.dock_hovered && state.config.dock_autohide {
+                if !state.dock_hovered && state.dock_effective_autohide() {
                     state.dock_state.close_context_menu();
                     state.dock_state.set_hover(None);
                     state.dock_start_anim(0.0);

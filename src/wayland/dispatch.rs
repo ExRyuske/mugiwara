@@ -233,7 +233,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                     state.dock_hovered = true;
                     state.dock_hide_at = None;
                     state.dock_reveal(qh);
-                    if !state.config.dock_autohide || state.dock_progress > 0.5 {
+                    if !state.dock_effective_autohide() || state.dock_progress > 0.5 {
                         state.handle_dock_motion(surface_x as f32, surface_y as f32, qh);
                     } else {
                         state.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
@@ -314,7 +314,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for AppState {
                     if state.dock_hovered && state.dock_target < 0.5 {
                         state.dock_reveal(qh);
                     }
-                    if !state.config.dock_autohide || state.dock_progress > 0.2 {
+                    if !state.dock_effective_autohide() || state.dock_progress > 0.2 {
                         state.handle_dock_motion(surface_x as f32, surface_y as f32, qh);
                     }
                     return;

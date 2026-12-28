@@ -172,6 +172,7 @@ hl.window_rule({{
     name = "strawhat-float-default",
     match = {{ class = "^.+$" }},
     float = true,
+    persistent_size = true,
 }})
 
 -- Windows Aero Snap, Maximize / Restore / Minimize
@@ -526,6 +527,7 @@ mod tests {
         assert!(lua.contains("hl.dsp.window.resize()"));
         assert!(lua.contains("strawhatZoom"));
         assert!(lua.contains("strawhat-float-default"));
+        assert!(lua.contains("persistent_size = true"));
         assert!(lua.contains("follow_mouse = 2"));
         assert!(lua.contains("window snap-left"));
         assert!(lua.contains("hl.plugin.hyprbars.add_button"));
@@ -581,6 +583,7 @@ mod tests {
 
         let lua_tile = render_hyprland_lua("strawhat", false, &cfg);
         assert!(!lua_tile.contains("strawhat-float-default"));
+        assert!(!lua_tile.contains("persistent_size = true"));
         assert!(lua_tile.contains("allow_new_top_layers_over_existing_fullscreen = true"));
         assert!(lua_tile.contains("follow_mouse = 1"));
         assert!(lua_tile.contains("enabled = false"));

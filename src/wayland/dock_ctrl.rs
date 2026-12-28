@@ -1,8 +1,51 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DockFullscreenMode {
+    Normal,
+    Hidden,
+    OverFullscreen,
+}
+
+pub(super) fn compute_dock_fs_policy(
+    wins: &[crate::compositor::WindowInfo],
+    active_ws_ids: &[String],
+    focused_monitor: Option<&str>,
+) -> DockFullscreenMode {
+    let ws_wins: Vec<&crate::compositor::WindowInfo> = wins
+        .iter()
+        .filter(|w| {
+            !w.minimized && (active_ws_ids.is_empty() || active_ws_ids.contains(&w.workspace_id))
+        })
+        .collect();
+    let has_mon_names = ws_wins.iter().any(|w| !w.monitor.is_empty());
+    let scoped: Vec<&crate::compositor::WindowInfo> = if has_mon_names {
+        if let Some(mon) = focused_monitor.filter(|m| !m.is_empty()) {
+            ws_wins.into_iter().filter(|w| w.monitor == mon).collect()
+        } else {
+            ws_wins
+        }
+    } else {
+        ws_wins
+    };
+    if !scoped.iter().any(|w| w.fullscreen) {
+        return DockFullscreenMode::Normal;
+    }
+    if scoped.iter().any(|w| !w.fullscreen && w.focused) {
+        DockFullscreenMode::OverFullscreen
+    } else {
+        DockFullscreenMode::Hidden
+    }
+}
+
 impl AppState {
+    pub(super) fn dock_effective_autohide(&self) -> bool {
+        self.config.dock_autohide || self.dock_over_fullscreen
+    }
+
     pub(super) fn hide_dock(&mut self) {
         self.dock_state.close_context_menu();
+        self.dock_over_fullscreen = false;
         self.dock_hovered = false;
         self.dock_hide_at = None;
         self.dock_anim_start = None;
@@ -29,7 +72,7 @@ impl AppState {
     }
 
     pub(super) fn dock_reveal(&mut self, qh: &QueueHandle<Self>) {
-        if !self.config.dock_autohide || self.dock_drag_suppressed {
+        if !self.dock_effective_autohide() || self.dock_drag_suppressed {
             return;
         }
         self.dock_hide_at = None;
@@ -44,7 +87,7 @@ impl AppState {
     }
 
     pub(super) fn dock_schedule_hide(&mut self) {
-        if !self.config.dock_autohide || self.dock_hovered || self.dock_state.drag.is_some() {
+        if !self.dock_effective_autohide() || self.dock_hovered || self.dock_state.drag.is_some() {
             return;
         }
         let delay_ms = if self.dock_state.context_menu.is_some() {
@@ -133,15 +176,29 @@ impl AppState {
             .filter(|w| w.active)
             .map(|w| w.id.clone())
             .collect();
-        let has_fs = wins.iter().any(|w| {
-            w.fullscreen
-                && !w.minimized
-                && (active_ws_ids.is_empty() || active_ws_ids.contains(&w.workspace_id))
-        });
-        if has_fs {
+        let out_idx = self.active_output_index();
+        let focused_mon: Option<String> = out_idx
+            .and_then(|i| {
+                let n = &self.outputs[i].name;
+                (!n.is_empty()).then(|| n.clone())
+            })
+            .or_else(|| {
+                self.compositor_backend
+                    .monitors()
+                    .into_iter()
+                    .find(|m| m.focused)
+                    .map(|m| m.name)
+                    .filter(|n| !n.is_empty())
+            });
+        let fs_mode = compute_dock_fs_policy(&wins, &active_ws_ids, focused_mon.as_deref());
+        if fs_mode == DockFullscreenMode::Hidden {
             self.hide_dock();
             return;
         }
+        let over_fs = fs_mode == DockFullscreenMode::OverFullscreen;
+        let eff_autohide = self.config.dock_autohide || over_fs;
+        let mode_changed = self.dock_over_fullscreen != over_fs;
+
         let (Some(compositor), Some(layer_shell)) =
             (self.compositor.clone(), self.layer_shell.clone())
         else {
@@ -155,7 +212,6 @@ impl AppState {
         self.dock_state
             .rebuild(&self.config.pinned_apps, &wins, &self.apps);
 
-        let out_idx = self.active_output_index();
         let initial_scale = self.effective_output_scale(out_idx);
         let cur_scale = self
             .dock_surf
@@ -192,7 +248,7 @@ impl AppState {
         mix(&target_w.to_le_bytes());
         mix(&target_h.to_le_bytes());
         mix(&(cur_scale.to_bits()).to_le_bytes());
-        mix(&[self.config.dock_autohide as u8, theme_changed as u8]);
+        mix(&[eff_autohide as u8, over_fs as u8, theme_changed as u8]);
         for it in &self.dock_state.items {
             mix(it.key.as_bytes());
             mix(&[
@@ -203,11 +259,12 @@ impl AppState {
             ]);
         }
 
-        let needs_create = self
-            .dock_surf
-            .as_ref()
-            .map(|d| d.closed_by_compositor)
-            .unwrap_or(true);
+        let needs_create = mode_changed
+            || self
+                .dock_surf
+                .as_ref()
+                .map(|d| d.closed_by_compositor)
+                .unwrap_or(true);
         if !needs_create && sig == self.dock_last_sig && !theme_changed {
             return;
         }
@@ -217,14 +274,21 @@ impl AppState {
             if let Some(old) = self.dock_surf.take() {
                 old.destroy();
             }
+            self.dock_over_fullscreen = over_fs;
             let wl_out = out_idx.map(|i| self.outputs[i].output.clone());
-            if self.config.dock_autohide {
+            if eff_autohide {
                 self.dock_progress = 0.0;
                 self.dock_anim_from = 0.0;
                 self.dock_target = 0.0;
                 self.dock_anim_start = None;
                 self.dock_hide_at = None;
                 self.dock_hovered = false;
+            } else {
+                self.dock_progress = 1.0;
+                self.dock_anim_from = 1.0;
+                self.dock_target = 1.0;
+                self.dock_anim_start = None;
+                self.dock_hide_at = None;
             }
             self.dock_surf = Some(LayerSurfaceBuf::create(
                 &compositor,
@@ -233,10 +297,14 @@ impl AppState {
                 self.frac_scale_mgr.as_ref(),
                 Some(FracScaleTarget::Dock),
                 wl_out.as_ref(),
-                zwlr_layer_shell_v1::Layer::Top,
+                if over_fs {
+                    zwlr_layer_shell_v1::Layer::Overlay
+                } else {
+                    zwlr_layer_shell_v1::Layer::Top
+                },
                 "strawhat-dock",
                 zwlr_layer_surface_v1::Anchor::Bottom,
-                if self.config.dock_autohide {
+                if eff_autohide {
                     0
                 } else {
                     (64.0 * density).round() as i32
@@ -278,6 +346,7 @@ impl AppState {
             return;
         };
         let active_out_idx = self.active_output_index();
+        let eff_autohide = self.dock_effective_autohide();
         let Some(d) = self.dock_surf.as_mut() else {
             return;
         };
@@ -301,7 +370,7 @@ impl AppState {
         };
         pixmap.fill(Color::TRANSPARENT);
 
-        let progress = if self.config.dock_autohide {
+        let progress = if eff_autohide {
             self.dock_progress.clamp(0.0, 1.0)
         } else {
             1.0
@@ -379,7 +448,7 @@ impl AppState {
                     );
                 }
             }
-            if !self.config.dock_autohide || self.dock_target > 0.5 {
+            if !eff_autohide || self.dock_target > 0.5 {
                 for rect in self.dock_state.desktop_input_rects(ph as f32) {
                     region.add(
                         (rect.x / buf_scale).floor() as i32,
@@ -555,7 +624,7 @@ impl AppState {
             }
             return;
         }
-        if self.config.dock_autohide && self.dock_progress < 0.35 {
+        if self.dock_effective_autohide() && self.dock_progress < 0.35 {
             return;
         }
         let Some(hit) = self.dock_state.hit_test(px, py) else {
@@ -702,5 +771,124 @@ impl AppState {
             1.0,
         );
         sp.commit_pixmap(&shm, qh, &pixmap, BufferSlot::SnapPreview, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::WindowInfo;
+
+    fn mk_win(
+        id: &str,
+        ws: &str,
+        mon: &str,
+        fullscreen: bool,
+        focused: bool,
+        minimized: bool,
+    ) -> WindowInfo {
+        WindowInfo {
+            id: id.into(),
+            stable_id: None,
+            title: id.into(),
+            app_id: "test".into(),
+            workspace_id: ws.into(),
+            monitor: mon.into(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused,
+            floating: !fullscreen,
+            fullscreen,
+            minimized,
+        }
+    }
+
+    #[test]
+    fn computes_dock_fullscreen_policy_for_all_scenarios() {
+        let active = vec!["1".to_string()];
+
+        // Normal (no fullscreen)
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[mk_win("a", "1", "DP-1", false, true, false)],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::Normal
+        );
+
+        // Fullscreen focused
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[mk_win("fs", "1", "DP-1", true, true, false)],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::Hidden
+        );
+
+        // Fullscreen + unfocused floating window
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[
+                    mk_win("fs", "1", "DP-1", true, true, false),
+                    mk_win("fl", "1", "DP-1", false, false, false),
+                ],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::Hidden
+        );
+
+        // Fullscreen + focused floating window -> OverFullscreen
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[
+                    mk_win("fs", "1", "DP-1", true, false, false),
+                    mk_win("fl", "1", "DP-1", false, true, false),
+                ],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::OverFullscreen
+        );
+
+        // Fullscreen on inactive workspace
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[
+                    mk_win("fs", "2", "DP-1", true, true, false),
+                    mk_win("a", "1", "DP-1", false, true, false),
+                ],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::Normal
+        );
+
+        // Fullscreen on other monitor
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[
+                    mk_win("fs", "1", "HDMI-A-1", true, false, false),
+                    mk_win("a", "1", "DP-1", false, true, false),
+                ],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::Normal
+        );
+
+        // Minimized fullscreen window
+        assert_eq!(
+            compute_dock_fs_policy(
+                &[mk_win("fs", "1", "DP-1", true, true, true)],
+                &active,
+                Some("DP-1")
+            ),
+            DockFullscreenMode::Normal
+        );
     }
 }
