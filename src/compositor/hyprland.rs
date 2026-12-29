@@ -57,11 +57,14 @@ struct HyprWorkspace {
 
 #[derive(Debug, Deserialize)]
 struct HyprClient {
+    #[serde(default)]
     address: String,
     #[serde(default)]
     mapped: bool,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    xwayland: bool,
     #[serde(default)]
     at: [i32; 2],
     #[serde(default)]
@@ -207,6 +210,40 @@ impl HyprlandBackend {
         };
         serde_json::from_str::<Vec<HyprClient>>(&raw).unwrap_or_default()
     }
+}
+
+/// Modifier keysyms released on an active XWayland client before Strawhat takes
+/// exclusive keyboard focus so remote-desktop apps like Citrix do not keep modifiers stuck.
+const XWAYLAND_MODIFIER_KEYS: [&str; 8] = [
+    "Super_L",
+    "Super_R",
+    "Alt_L",
+    "Alt_R",
+    "Control_L",
+    "Control_R",
+    "Shift_L",
+    "Shift_R",
+];
+
+fn active_xwayland_window_address(raw_json: &str) -> Option<String> {
+    let c: HyprClient = serde_json::from_str(raw_json).ok()?;
+    if c.mapped && !c.hidden && c.xwayland && !c.address.is_empty() {
+        Some(c.address)
+    } else {
+        None
+    }
+}
+
+fn build_release_modifiers_lua(window_addr: &str) -> String {
+    let esc = escape_lua_single(window_addr);
+    let keys = XWAYLAND_MODIFIER_KEYS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "for _, k in ipairs({{{keys}}}) do hl.dispatch(hl.dsp.send_key_state({{ mods = '', key = k, state = 'up', window = 'address:{esc}' }})) end"
+    )
 }
 
 /// Returns client addresses (in reverse stack order so relative z-order is preserved)
@@ -451,6 +488,16 @@ impl CompositorBackend for HyprlandBackend {
         self.lower_windows_over_fullscreen_in(&clients, fs_window_id);
     }
 
+    fn release_active_xwayland_modifiers(&self) {
+        let Ok(raw) = self.hypr_cmd("j/activewindow") else {
+            return;
+        };
+        let Some(addr) = active_xwayland_window_address(&raw) else {
+            return;
+        };
+        let _ = self.exec_lua(&build_release_modifiers_lua(&addr));
+    }
+
     fn close_window(&self, id: &str) -> Result<(), String> {
         let esc = escape_lua_single(id);
         let lua = format!("hl.dispatch(hl.dsp.window.close({{ window = 'address:{esc}' }}))");
@@ -570,5 +617,50 @@ mod tests {
             vec!["0xtop".to_string(), "0xbot".to_string()]
         );
         assert!(select_windows_over_fullscreen(&clients, "0xbot").is_empty());
+    }
+
+    #[test]
+    fn extracts_active_xwayland_window_address_and_ignores_wayland_or_empty() {
+        assert_eq!(
+            active_xwayland_window_address(
+                r#"{"address":"0x123","mapped":true,"hidden":false,"xwayland":true}"#
+            )
+            .as_deref(),
+            Some("0x123")
+        );
+        assert_eq!(
+            active_xwayland_window_address(
+                r#"{"address":"0x123","mapped":true,"hidden":false,"xwayland":false}"#
+            ),
+            None
+        );
+        assert_eq!(
+            active_xwayland_window_address(
+                r#"{"address":"0x123","mapped":true,"hidden":true,"xwayland":true}"#
+            ),
+            None
+        );
+        assert_eq!(
+            active_xwayland_window_address(
+                r#"{"address":"0x123","mapped":false,"hidden":false,"xwayland":true}"#
+            ),
+            None
+        );
+        assert_eq!(active_xwayland_window_address("{}"), None);
+    }
+
+    #[test]
+    fn builds_release_modifiers_lua_in_safe_order() {
+        let lua = build_release_modifiers_lua("0xabc");
+        assert!(lua.contains("hl.dsp.send_key_state"));
+        assert!(lua.contains("mods = ''"));
+        assert!(lua.contains("state = 'up'"));
+        assert!(lua.contains("window = 'address:0xabc'"));
+        for key in XWAYLAND_MODIFIER_KEYS {
+            assert!(lua.contains(&format!("'{key}'")), "missing {key} in {lua}");
+        }
+        let super_pos = lua.find("'Super_L'").unwrap();
+        let shift_pos = lua.find("'Shift_L'").unwrap();
+        assert!(super_pos < shift_pos);
     }
 }

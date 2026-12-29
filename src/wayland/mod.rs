@@ -608,8 +608,13 @@ impl AppState {
         namespace: &str,
         interactivity: zwlr_layer_surface_v1::KeyboardInteractivity,
     ) -> Result<(), String> {
+        let had_overlay = self.overlay.is_some();
         if let Some(ov) = self.overlay.take() {
             ov.destroy();
+        }
+        if !had_overlay && interactivity == zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive
+        {
+            self.compositor_backend.release_active_xwayland_modifiers();
         }
         let compositor = self
             .compositor
