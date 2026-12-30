@@ -1,4 +1,4 @@
-# strawhat
+# mugiwara
 
 Universal lightweight pure-Rust Wayland desktop shell daemon and CLI — evolving from a multi-compositor UX layer into the core shell of a custom Linux desktop environment.
 
@@ -9,21 +9,21 @@ Universal lightweight pure-Rust Wayland desktop shell daemon and CLI — evolvin
 From GitHub Releases (one command):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ExRyuske/mugiwara/main/install.sh | bash
 ```
 
 [install.sh](install.sh) automatically:
-1. Installs the binary to `~/.local/bin/strawhat` (reuses a fresh local build or adjacent binary, otherwise downloads `strawhat-linux-<arch>.tar.gz` with SHA-256 verification; pass `--from-source` to force `cargo build --release`).
-2. Downloads multilingual **PP-OCRv5** neural OCR models (`eslav`, `latin`, `cjk`) to `~/.local/share/strawhat/ocr/`.
-3. On **Hyprland** in `floating` mode, compiles the patched **hyprbars** plugin to `~/.local/lib/strawhat/hyprbars.so` (vector Cairo `− □ ×` buttons, exact `%WIN%` targeting, `DragController` live Aero Snap preview, fullscreen drag/resize protection, stuck-click release fix, floating-over-fullscreen bar input fix for Citrix/wfica, smart cursor-relative placement for undocked/child floating panels like OBS, and focus refresh on fullscreen/floating transitions) and disables `suppress-maximize-events` in `windowrules.lua` (with backup).
-4. Runs `strawhat setup --apply`, reloads the compositor, and restarts the daemon.
+1. Installs the binary to `~/.local/bin/mugiwara` (reuses a fresh local build or adjacent binary, otherwise downloads `mugiwara-linux-<arch>.tar.gz` with SHA-256 verification; pass `--from-source` to force `cargo build --release`).
+2. Downloads multilingual **PP-OCRv5** neural OCR models (`eslav`, `latin`, `cjk`) to `~/.local/share/mugiwara/ocr/`.
+3. On **Hyprland** in `floating` mode, compiles the patched **hyprbars** plugin to `~/.local/lib/mugiwara/hyprbars.so` (vector Cairo `− □ ×` buttons, exact `%WIN%` targeting, `DragController` live Aero Snap preview, fullscreen drag/resize protection, stuck-click release fix, floating-over-fullscreen bar input fix for Citrix/wfica, smart cursor-relative placement for undocked/child floating panels like OBS, and focus refresh on fullscreen/floating transitions) and disables `suppress-maximize-events` in `windowrules.lua` (with backup).
+4. Runs `mugiwara setup --apply`, reloads the compositor, and restarts the daemon.
 
-Options: `--mode floating|tiling`, `--ocr-all` (adds `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Override the GitHub repo via `STRAWHAT_REPO` (default: `ExRyuske/strawhat`).
+Options: `--mode floating|tiling`, `--ocr-all` (adds `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Override the GitHub repo via `MUGIWARA_REPO` (default: `ExRyuske/mugiwara`).
 
 Uninstall (restores config backups):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/ExRyuske/mugiwara/main/install.sh | bash -s -- --uninstall
 ```
 
 ## Architecture
@@ -53,38 +53,38 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
    - Smart cursor-relative placement for child/undocked floating panels (e.g., OBS detached docks) instead of snapping far away to screen center.
    - `SUPER + Left / Right / Up / Down` Aero Snap, maximize/restore, minimize; live Aero Snap preview on drag.
 4. **Wallpaper Engine Compatibility Bridge (`linux-wallpaperengine`)**
-   - All Wallpaper Engine rendering (`Scene`, `Video`, `Web`, `Image`) runs exclusively via **`linux-wallpaperengine`** (install with `strawhat wallpaper install-engine`), passing `--assets-dir`, `--fps`, `--volume`/`--silent`, `--scaling`, `--no-fullscreen-pause`, `--set-property`, and per-monitor `--screen-root`.
-   - **Steam Wallpaper Engine `config.json` bridge**: detects Steam libraries, parses `config.json` with Proton path translation (`Z:\`, `C:\`), reads `project.json` metadata, launches the official Steam Wallpaper Engine UI (`strawhat wallpaper ui`), and optionally live-syncs changes (`sync_steam_ui`).
+   - All Wallpaper Engine rendering (`Scene`, `Video`, `Web`, `Image`) runs exclusively via **`linux-wallpaperengine`** (install with `mugiwara wallpaper install-engine`), passing `--assets-dir`, `--fps`, `--volume`/`--silent`, `--scaling`, `--no-fullscreen-pause`, `--set-property`, and per-monitor `--screen-root`.
+   - **Steam Wallpaper Engine `config.json` bridge**: detects Steam libraries, parses `config.json` with Proton path translation (`Z:\`, `C:\`), reads `project.json` metadata, launches the official Steam Wallpaper Engine UI (`mugiwara wallpaper ui`), and optionally live-syncs changes (`sync_steam_ui`).
 5. **Settings UI (3 Tabs) & i18n (`Auto | EN | RU`)**
-   - `strawhat settings [general|shortcuts|wallpapers]` opens the clipped 3-tab overlay: **General** (language + live toggles), **Shortcuts** (interactive key rebinding), and **Wallpapers** (Steam Wallpaper Engine compatibility status, auto-sync, launch UI via `linux-wallpaperengine`).
+   - `mugiwara settings [general|shortcuts|wallpapers]` opens the clipped 3-tab overlay: **General** (language + live toggles), **Shortcuts** (interactive key rebinding), and **Wallpapers** (Steam Wallpaper Engine compatibility status, auto-sync, launch UI via `linux-wallpaperengine`).
 6. **Smooth Cursor Zoom (`SUPER + Scroll`)**
    - Instant Lua-native zoom on Hyprland with `zoom_detached_camera = true`; `SUPER + Middle Click` resets to `1.0`.
 7. **Screenshot & Multilingual Neural OCR (`SUPER + Shift + S` / `SUPER + Shift + T`)**
    - Draggable icon-only annotation toolbar (`Select`, `OCR`, `Pen`, `Arrow`, `Rect`, `Highlighter`, 5 colors, undo, clear) saving PNG to `$XDG_PICTURES_DIR/Screenshots` and clipboard.
-   - Pure-Rust **PP-OCRv5** neural OCR (`eslav`, `latin`, `cjk`, optional `korean`) in a short-lived `strawhat ocr-worker` subprocess.
+   - Pure-Rust **PP-OCRv5** neural OCR (`eslav`, `latin`, `cjk`, optional `korean`) in a short-lived `mugiwara ocr-worker` subprocess.
 
 ## CLI
 
 ```text
-strawhat daemon                                      Start background daemon (0% idle CPU)
-strawhat super                                       SUPER tap cycle (Overview -> App Grid -> close)
-strawhat overview / overview-ws <index> / apps       Open workspace overview or app grid
-strawhat settings                                    Open 3-tab Settings overlay
-strawhat switcher [next|prev] [--hold] [--same-app]  Switch windows (Alt+Tab or SUPER+~)
-strawhat app-switcher [next|prev] [--hold]           Switch windows of the active app
-strawhat search <query> / close                      Search or close active overlay
-strawhat window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
-strawhat zoom <in|out|reset>                         Zoom toward cursor
-strawhat screenshot [region|ocr|full]                Capture/draw/OCR -> clipboard + folder
-strawhat ocr-full / ocr-install [default|all|...]    Full-screen OCR / install PP-OCRv5 models
-strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine via linux-wallpaperengine
-strawhat setup [--apply] [--mode floating|tiling]
-strawhat status / quit / -V, --version
+mugiwara daemon                                      Start background daemon (0% idle CPU)
+mugiwara super                                       SUPER tap cycle (Overview -> App Grid -> close)
+mugiwara overview / overview-ws <index> / apps       Open workspace overview or app grid
+mugiwara settings                                    Open 3-tab Settings overlay
+mugiwara switcher [next|prev] [--hold] [--same-app]  Switch windows (Alt+Tab or SUPER+~)
+mugiwara app-switcher [next|prev] [--hold]           Switch windows of the active app
+mugiwara search <query> / close                      Search or close active overlay
+mugiwara window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
+mugiwara zoom <in|out|reset>                         Zoom toward cursor
+mugiwara screenshot [region|ocr|full]                Capture/draw/OCR -> clipboard + folder
+mugiwara ocr-full / ocr-install [default|all|...]    Full-screen OCR / install PP-OCRv5 models
+mugiwara wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine via linux-wallpaperengine
+mugiwara setup [--apply] [--mode floating|tiling]
+mugiwara status / quit / -V, --version
 ```
 
-Targets modern **Hyprland Lua** (`~/.config/hypr/config/strawhat.lua`, `eval hl.*` IPC) and modern upstream Wayland protocols.
+Targets modern **Hyprland Lua** (`~/.config/hypr/config/mugiwara.lua`, `eval hl.*` IPC) and modern upstream Wayland protocols.
 
-## Configuration (`~/.config/strawhat/config.json`)
+## Configuration (`~/.config/mugiwara/config.json`)
 
 Includes `language` (`auto`/`en`/`ru`), `window_mode`, `window_titlebar`, `csd_skip_classes`, `opaque_windows`, `focus_on_activate`, `dock_enabled`, `dock_autohide`, `pinned_apps`, `hidden_apps`, `app_folders`, `follow_system_theme`, `wallpaper_engine` (`enabled`, `bg`, `fps`, `volume`, `silent`, `scaling`, `pause_on_fullscreen`, `sync_steam_ui`, `properties`, `monitors`, `extra_args`), and `shortcuts` (including `app_switcher_next`, `app_switcher_prev`).
 

@@ -129,7 +129,7 @@ pub fn install_engine() -> Result<(), String> {
             ));
         }
     }
-    let tmp = env::temp_dir().join(format!("strawhat-lwe-build-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("mugiwara-lwe-build-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     println!(
         "Cloning Almamu/linux-wallpaperengine into {}...",
@@ -333,9 +333,9 @@ pub fn detect_x11_display() -> Option<String> {
 
 pub fn lwe_log_path() -> PathBuf {
     if let Some(rt) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(rt).join("strawhat-lwe.log");
+        return PathBuf::from(rt).join("mugiwara-lwe.log");
     }
-    PathBuf::from("/tmp/strawhat-lwe.log")
+    PathBuf::from("/tmp/mugiwara-lwe.log")
 }
 
 pub fn steam_wpe_config_path() -> Option<PathBuf> {
@@ -941,9 +941,9 @@ pub fn parse_steam_wpe_config_str(raw: &str, install_dir: &Path) -> Option<Steam
 
 pub fn custom_wallpapers_dir() -> PathBuf {
     if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("strawhat").join("wallpapers");
+        return PathBuf::from(xdg).join("mugiwara").join("wallpapers");
     }
-    home_dir().join(".local/share/strawhat/wallpapers")
+    home_dir().join(".local/share/mugiwara/wallpapers")
 }
 
 pub fn workshop_dirs_mtime_sig() -> u64 {
@@ -1174,7 +1174,7 @@ pub fn pick_local_wallpaper_dialog() -> Result<Option<PathBuf>, String> {
         c
     } else {
         return Err(
-            "neither 'zenity' nor 'kdialog' found; use `strawhat wallpaper import <path>`"
+            "neither 'zenity' nor 'kdialog' found; use `mugiwara wallpaper import <path>`"
                 .to_string(),
         );
     };
@@ -1206,7 +1206,7 @@ fn cache_patched_dir_for(id: &str) -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".cache"));
-    cache_base.join("strawhat").join("wpe_patched").join(id)
+    cache_base.join("mugiwara").join("wpe_patched").join(id)
 }
 
 fn is_within_dir(child: &Path, root: &Path) -> bool {
@@ -1648,7 +1648,7 @@ pub fn find_lwe_libcef_path() -> Option<PathBuf> {
     None
 }
 
-const WPE_SHIM_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libstrawhat_wpe_shim.so"));
+const WPE_SHIM_SO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libmugiwara_wpe_shim.so"));
 
 fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1664,9 +1664,9 @@ pub fn ensure_wpe_shim_path() -> Option<PathBuf> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".cache"));
-    let dir = cache_base.join("strawhat");
+    let dir = cache_base.join("mugiwara");
     let hash = fnv1a_64_bytes(WPE_SHIM_SO);
-    let fname = format!("libstrawhat_wpe_shim_{hash:016x}.so");
+    let fname = format!("libmugiwara_wpe_shim_{hash:016x}.so");
     let target = dir.join(&fname);
     if let Ok(meta) = fs::metadata(&target) {
         if meta.is_file() && meta.len() == WPE_SHIM_SO.len() as u64 {
@@ -1678,7 +1678,7 @@ pub fn ensure_wpe_shim_path() -> Option<PathBuf> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.starts_with("libstrawhat_wpe_shim_") && s.ends_with(".so") && s != fname {
+            if s.starts_with("libmugiwara_wpe_shim_") && s.ends_with(".so") && s != fname {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -1695,7 +1695,7 @@ pub fn cef_profile_dir() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local").join("share"));
-    data_base.join("strawhat").join("wpe_cef_profile")
+    data_base.join("mugiwara").join("wpe_cef_profile")
 }
 
 pub fn clean_stale_cef_locks(profile_dir: &Path) {
@@ -1967,7 +1967,7 @@ pub fn prepare_lwe_target_dir(dir: &Path) -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".cache"));
     let shadow = cache_base
-        .join("strawhat")
+        .join("mugiwara")
         .join("wpe_patched")
         .join(dir_name);
     if mirror_dir_hardlink(dir, &shadow, true).is_err() {
@@ -2020,7 +2020,7 @@ pub fn hd_cache_path(id: &str) -> PathBuf {
         })
         .collect();
     cache_base
-        .join("strawhat")
+        .join("mugiwara")
         .join(format!("wpe_hd_{sanitized}.png"))
 }
 
@@ -2281,7 +2281,7 @@ pub fn build_lwe_args_with_gpu(
         args.push(volume.clamp(0, 100).to_string());
     }
     let norm_scaling = normalize_wpe_scaling(scaling);
-    // Strawhat natively enforces fullscreen/maximized/focused/battery rules uniformly across scene/video/web.
+    // Mugiwara natively enforces fullscreen/maximized/focused/battery rules uniformly across scene/video/web.
     args.push("--no-fullscreen-pause".to_string());
     for (k, v) in props {
         if !k.trim().is_empty() && !is_internal_we_prop_key(k) {
@@ -2344,7 +2344,7 @@ pub fn apply_wallpaper_plan(
 
     if !is_installed() {
         return Err(
-            "linux-wallpaperengine not found in PATH (install via `strawhat wallpaper install-engine`)"
+            "linux-wallpaperengine not found in PATH (install via `mugiwara wallpaper install-engine`)"
                 .to_string(),
         );
     }
@@ -2406,15 +2406,15 @@ pub fn apply_wallpaper_plan(
         let profile = cef_profile_dir();
         let _ = fs::create_dir_all(&profile);
         clean_stale_cef_locks(&profile);
-        cmd.env("STRAWHAT_CEF_PROFILE", &profile);
+        cmd.env("MUGIWARA_CEF_PROFILE", &profile);
         let eff_fps = if fps > 0 { fps.clamp(1, 60) } else { 30 };
-        cmd.env("STRAWHAT_WPE_FPS", eff_fps.to_string());
+        cmd.env("MUGIWARA_WPE_FPS", eff_fps.to_string());
     }
     if all_web {
-        cmd.env("STRAWHAT_WPE_WEB_OPTIMIZE", "1");
+        cmd.env("MUGIWARA_WPE_WEB_OPTIMIZE", "1");
     }
     if no_msaa {
-        cmd.env("STRAWHAT_WPE_NO_MSAA", "1");
+        cmd.env("MUGIWARA_WPE_NO_MSAA", "1");
     }
     if let Some(wd) = detect_wayland_display() {
         cmd.env("WAYLAND_DISPLAY", wd);
@@ -2539,7 +2539,7 @@ mod tests {
 
     #[test]
     fn parses_workshop_project_dir_and_properties() {
-        let dir = env::temp_dir().join(format!("strawhat-wpe-test-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("mugiwara-wpe-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(
@@ -2708,7 +2708,7 @@ mod tests {
             Some("111222333".to_string())
         );
 
-        let tmp = env::temp_dir().join(format!("strawhat-wpe-cfg-{}", std::process::id()));
+        let tmp = env::temp_dir().join(format!("mugiwara-wpe-cfg-{}", std::process::id()));
         fs::write(
             &tmp,
             r#"{
@@ -2775,7 +2775,7 @@ mod tests {
         );
         let _ = fs::remove_file(&tmp);
 
-        let proj_dir = env::temp_dir().join(format!("strawhat-wpe-proj-{}", std::process::id()));
+        let proj_dir = env::temp_dir().join(format!("mugiwara-wpe-proj-{}", std::process::id()));
         let _ = fs::remove_dir_all(&proj_dir);
         fs::create_dir_all(&proj_dir).unwrap();
         fs::write(proj_dir.join("project.json"), "{}").unwrap();
@@ -2919,7 +2919,7 @@ mod tests {
         );
         assert_eq!(sanitize_css_hex_color("0.5 0.5 0.5"), None);
 
-        let dir = env::temp_dir().join(format!("strawhat-wpe-patch-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("mugiwara-wpe-patch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let orig_json = r##"{
@@ -2962,7 +2962,7 @@ mod tests {
         );
 
         // Valid project.json returns original dir unchanged
-        let clean_dir = env::temp_dir().join(format!("strawhat-wpe-clean-{}", std::process::id()));
+        let clean_dir = env::temp_dir().join(format!("mugiwara-wpe-clean-{}", std::process::id()));
         let _ = fs::remove_dir_all(&clean_dir);
         fs::create_dir_all(&clean_dir).unwrap();
         fs::write(
@@ -2979,21 +2979,21 @@ mod tests {
 
     #[test]
     fn builds_ld_preload_and_web_gpu_flags() {
-        let shim = Path::new("/home/u/.cache/strawhat/libstrawhat_wpe_shim_0123.so");
+        let shim = Path::new("/home/u/.cache/mugiwara/libmugiwara_wpe_shim_0123.so");
         let lib = Path::new("/opt/linux-wallpaperengine/libcef.so");
         assert_eq!(
             build_ld_preload_list(&[shim, lib], None),
-            "/home/u/.cache/strawhat/libstrawhat_wpe_shim_0123.so:/opt/linux-wallpaperengine/libcef.so"
+            "/home/u/.cache/mugiwara/libmugiwara_wpe_shim_0123.so:/opt/linux-wallpaperengine/libcef.so"
         );
         assert_eq!(
             build_ld_preload_list(
                 &[shim, lib],
                 Some("/usr/lib/foo.so:/opt/linux-wallpaperengine/libcef.so:/usr/lib/bar.so"),
             ),
-            "/home/u/.cache/strawhat/libstrawhat_wpe_shim_0123.so:/opt/linux-wallpaperengine/libcef.so:/usr/lib/foo.so:/usr/lib/bar.so"
+            "/home/u/.cache/mugiwara/libmugiwara_wpe_shim_0123.so:/opt/linux-wallpaperengine/libcef.so:/usr/lib/foo.so:/usr/lib/bar.so"
         );
 
-        let web_dir = env::temp_dir().join(format!("strawhat-wpe-web-{}", std::process::id()));
+        let web_dir = env::temp_dir().join(format!("mugiwara-wpe-web-{}", std::process::id()));
         let _ = fs::remove_dir_all(&web_dir);
         fs::create_dir_all(&web_dir).unwrap();
         fs::write(
@@ -3058,7 +3058,7 @@ mod tests {
         assert!(custom_args.contains(&"--enable-gpu".to_string()));
 
         // Non-web (video) wallpaper does NOT get GPU disable flags.
-        let vid_dir = env::temp_dir().join(format!("strawhat-wpe-vid-{}", std::process::id()));
+        let vid_dir = env::temp_dir().join(format!("mugiwara-wpe-vid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&vid_dir);
         fs::create_dir_all(&vid_dir).unwrap();
         fs::write(
@@ -3092,7 +3092,7 @@ mod tests {
             b"/opt/linux-wallpaperengine/linux-wallpaperengine\0--type=zygote\0"
         ));
 
-        let prof = env::temp_dir().join(format!("strawhat-cef-lock-{}", std::process::id()));
+        let prof = env::temp_dir().join(format!("mugiwara-cef-lock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&prof);
         fs::create_dir_all(prof.join("Default")).unwrap();
         fs::write(prof.join("SingletonLock"), b"1").unwrap();
@@ -3117,7 +3117,7 @@ mod tests {
 
     #[test]
     fn imports_and_deletes_custom_and_hides_builtin_wallpaper() {
-        let root = env::temp_dir().join(format!("strawhat-wpe-import-{}", std::process::id()));
+        let root = env::temp_dir().join(format!("mugiwara-wpe-import-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let custom_root = root.join("custom");
         let src_dir = root.join("src");

@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn parses_noctalia_gtk4_css_import() {
-        let dir = env::temp_dir().join(format!("strawhat-theme-test-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("mugiwara-theme-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let noct = dir.join("noctalia.css");

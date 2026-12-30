@@ -302,7 +302,7 @@ impl AppState {
                 } else {
                     zwlr_layer_shell_v1::Layer::Top
                 },
-                "strawhat-dock",
+                "mugiwara-dock",
                 zwlr_layer_surface_v1::Anchor::Bottom,
                 if eff_autohide {
                     0
@@ -727,7 +727,7 @@ impl AppState {
                 None,
                 wl_out.as_ref(),
                 zwlr_layer_shell_v1::Layer::Top,
-                "strawhat-snap",
+                "mugiwara-snap",
                 Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
                 -1,
                 zwlr_layer_surface_v1::KeyboardInteractivity::None,

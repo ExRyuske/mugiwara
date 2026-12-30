@@ -279,7 +279,7 @@ pub fn notify_screenshot(path: &Path) {
     let _ = Command::new("notify-send")
         .args([
             "-a",
-            "Strawhat",
+            "Mugiwara",
             "-i",
             "camera-photo",
             crate::i18n::tr("Скриншот сохранён", "Screenshot saved"),

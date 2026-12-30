@@ -531,7 +531,7 @@ mod tests {
 
     #[test]
     fn resolves_256x256_only_breeze_and_rdns_icons() {
-        let base = env::temp_dir().join(format!("strawhat-icons-test-{}", std::process::id()));
+        let base = env::temp_dir().join(format!("mugiwara-icons-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let hicolor_256 = base.join("hicolor/256x256/apps");
         let breeze_48 = base.join("breeze/apps/48");

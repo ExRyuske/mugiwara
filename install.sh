@@ -6,7 +6,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
 else
   SCRIPT_DIR=""
 fi
-REPO="${STRAWHAT_REPO:-ExRyuske/strawhat}"
+REPO="${MUGIWARA_REPO:-ExRyuske/mugiwara}"
 FROM_SOURCE=0
 MODE="floating"
 OCR_PACK="default"
@@ -16,15 +16,15 @@ HYPRBARS_UPDATED=0
 UNINSTALL=0
 
 BIN_DIR="${HOME}/.local/bin"
-BIN_DEST="${BIN_DIR}/strawhat"
-LIB_DIR="${HOME}/.local/lib/strawhat"
+BIN_DEST="${BIN_DIR}/mugiwara"
+LIB_DIR="${HOME}/.local/lib/mugiwara"
 HYPRBARS_DEST="${LIB_DIR}/hyprbars.so"
-DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/strawhat"
+DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/mugiwara"
 CFG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}"
 
 usage() {
   cat <<'EOF'
-strawhat installer — установка одной командой
+mugiwara installer — установка одной командой
 
 Использование:
   ./install.sh [опции]
@@ -35,11 +35,11 @@ strawhat installer — установка одной командой
   --no-ocr-models          Не скачивать нейросетевые модели PP-OCRv5
   --no-hyprbars            Не собирать нативный плагин hyprbars для Hyprland
   --from-source            Принудительно собрать из исходников (cargo build --release)
-  --uninstall              Полностью удалить strawhat и восстановить бэкапы конфигов
+  --uninstall              Полностью удалить mugiwara и восстановить бэкапы конфигов
   -h, --help               Показать эту справку
 
 Переменные окружения:
-  STRAWHAT_REPO            Репозиторий GitHub Releases (по умолчанию: ExRyuske/strawhat)
+  MUGIWARA_REPO            Репозиторий GitHub Releases (по умолчанию: ExRyuske/mugiwara)
 EOF
 }
 
@@ -111,12 +111,12 @@ reload_compositor() {
 }
 
 do_uninstall() {
-  echo "==> Удаление strawhat..."
+  echo "==> Удаление mugiwara..."
   ensure_compositor_env
   if [[ -x "$BIN_DEST" ]]; then
     "$BIN_DEST" quit >/dev/null 2>&1 || true
   fi
-  pkill -x strawhat >/dev/null 2>&1 || true
+  pkill -x mugiwara >/dev/null 2>&1 || true
 
   if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 2>&1; then
     hyprctl plugin unload "$HYPRBARS_DEST" >/dev/null 2>&1 || true
@@ -124,11 +124,11 @@ do_uninstall() {
 
   rm -f "$BIN_DEST"
   rm -rf "$LIB_DIR" "$DATA_DIR"
-  rm -f "${CFG_DIR}/hypr/config/strawhat.lua"
+  rm -f "${CFG_DIR}/hypr/config/mugiwara.lua"
 
   local pairs=(
-    "${CFG_DIR}/hypr/hyprland.lua.bak.strawhat:${CFG_DIR}/hypr/hyprland.lua"
-    "${CFG_DIR}/hypr/config/windowrules.lua.bak.strawhat:${CFG_DIR}/hypr/config/windowrules.lua"
+    "${CFG_DIR}/hypr/hyprland.lua.bak.mugiwara:${CFG_DIR}/hypr/hyprland.lua"
+    "${CFG_DIR}/hypr/config/windowrules.lua.bak.mugiwara:${CFG_DIR}/hypr/config/windowrules.lua"
   )
   for pair in "${pairs[@]}"; do
     local bak="${pair%%:*}"
@@ -141,7 +141,7 @@ do_uninstall() {
   done
 
   reload_compositor
-  echo "Готово: strawhat удалён, резервные копии восстановлены."
+  echo "Готово: mugiwara удалён, резервные копии восстановлены."
 }
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
@@ -252,7 +252,7 @@ download_release_binary() {
 
   local api asset json urls api_url br_url sha_urls sha_api sha_br
   api="https://api.github.com/repos/${REPO}/releases/latest"
-  asset="strawhat-linux-${arch}.tar.gz"
+  asset="mugiwara-linux-${arch}.tar.gz"
   echo "    Загрузка релиза ${REPO} (${asset})..."
   json="$(fetch "$api")"
   urls="$(printf '%s' "$json" | extract_release_urls "$asset")"
@@ -263,47 +263,47 @@ download_release_binary() {
     exit 1
   fi
 
-  _STRAWHAT_DL_TMP="$(mktemp -d)"
-  trap 'rm -rf "${_STRAWHAT_DL_TMP:-}"; trap - RETURN' RETURN
-  download_release_asset "$api_url" "$br_url" "${_STRAWHAT_DL_TMP}/${asset}"
+  _MUGIWARA_DL_TMP="$(mktemp -d)"
+  trap 'rm -rf "${_MUGIWARA_DL_TMP:-}"; trap - RETURN' RETURN
+  download_release_asset "$api_url" "$br_url" "${_MUGIWARA_DL_TMP}/${asset}"
 
   sha_urls="$(printf '%s' "$json" | extract_release_urls "${asset}.sha256")"
   sha_api="$(printf '%s' "$sha_urls" | cut -f1)"
   sha_br="$(printf '%s' "$sha_urls" | cut -f2)"
   if [[ -n "${sha_api}${sha_br}" ]] && command -v sha256sum >/dev/null 2>&1; then
-    download_release_asset "$sha_api" "$sha_br" "${_STRAWHAT_DL_TMP}/${asset}.sha256"
-    (cd "$_STRAWHAT_DL_TMP" && sha256sum -c "${asset}.sha256")
+    download_release_asset "$sha_api" "$sha_br" "${_MUGIWARA_DL_TMP}/${asset}.sha256"
+    (cd "$_MUGIWARA_DL_TMP" && sha256sum -c "${asset}.sha256")
   fi
 
-  tar -C "$_STRAWHAT_DL_TMP" -xzf "${_STRAWHAT_DL_TMP}/${asset}"
+  tar -C "$_MUGIWARA_DL_TMP" -xzf "${_MUGIWARA_DL_TMP}/${asset}"
   local extracted_bin
-  extracted_bin="$(find "$_STRAWHAT_DL_TMP" -maxdepth 2 -type f -name strawhat | head -n1 || true)"
+  extracted_bin="$(find "$_MUGIWARA_DL_TMP" -maxdepth 2 -type f -name mugiwara | head -n1 || true)"
   if [[ -z "$extracted_bin" ]]; then
-    echo "Ошибка: бинарник strawhat не найден в архиве ${asset}." >&2
+    echo "Ошибка: бинарник mugiwara не найден в архиве ${asset}." >&2
     exit 1
   fi
   install -Dm755 "$extracted_bin" "$BIN_DEST"
-  rm -rf "$_STRAWHAT_DL_TMP"
-  _STRAWHAT_DL_TMP=""
+  rm -rf "$_MUGIWARA_DL_TMP"
+  _MUGIWARA_DL_TMP=""
   trap - RETURN
   echo "    Установлен релизный бинарник из ${REPO}."
 }
 
 install_binary() {
-  echo "==> Установка бинарника strawhat..."
+  echo "==> Установка бинарника mugiwara..."
   mkdir -p "$BIN_DIR"
-  if [[ "$FROM_SOURCE" -eq 0 && -n "$SCRIPT_DIR" ]] && binary_is_fresh "${SCRIPT_DIR}/target/release/strawhat"; then
-    install -Dm755 "${SCRIPT_DIR}/target/release/strawhat" "$BIN_DEST"
-    echo "    Использована готовая release-сборка: target/release/strawhat"
-  elif [[ "$FROM_SOURCE" -eq 0 && -n "$SCRIPT_DIR" ]] && binary_is_fresh "${SCRIPT_DIR}/strawhat"; then
-    install -Dm755 "${SCRIPT_DIR}/strawhat" "$BIN_DEST"
-    echo "    Использован готовый бинарник: ./strawhat"
+  if [[ "$FROM_SOURCE" -eq 0 && -n "$SCRIPT_DIR" ]] && binary_is_fresh "${SCRIPT_DIR}/target/release/mugiwara"; then
+    install -Dm755 "${SCRIPT_DIR}/target/release/mugiwara" "$BIN_DEST"
+    echo "    Использована готовая release-сборка: target/release/mugiwara"
+  elif [[ "$FROM_SOURCE" -eq 0 && -n "$SCRIPT_DIR" ]] && binary_is_fresh "${SCRIPT_DIR}/mugiwara"; then
+    install -Dm755 "${SCRIPT_DIR}/mugiwara" "$BIN_DEST"
+    echo "    Использован готовый бинарник: ./mugiwara"
   elif [[ "$FROM_SOURCE" -eq 0 && ( -z "$SCRIPT_DIR" || ! -f "${SCRIPT_DIR}/Cargo.toml" ) ]]; then
     download_release_binary
   elif command -v cargo >/dev/null 2>&1 && [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/Cargo.toml" ]]; then
     echo "    Сборка release-версии (cargo build --release)..."
     (cd "$SCRIPT_DIR" && cargo build --release)
-    install -Dm755 "${SCRIPT_DIR}/target/release/strawhat" "$BIN_DEST"
+    install -Dm755 "${SCRIPT_DIR}/target/release/mugiwara" "$BIN_DEST"
   else
     download_release_binary
   fi
@@ -363,7 +363,7 @@ PY
 
   if [[ "$ok" -eq 1 ]]; then
     # Patch hyprbars: (1) expand %WIN% & fix right-aligned button hitbox in barDeco.cpp,
-    # (2) stream universal DragController motion/end events to strawhat daemon in main.cpp.
+    # (2) stream universal DragController motion/end events to mugiwara daemon in main.cpp.
     python3 - "${tmp_dir}/hyprbars/barDeco.cpp" "${tmp_dir}/hyprbars/main.cpp" "$BIN_DEST" <<'PY'
 import sys, re
 
@@ -416,7 +416,7 @@ cfg_col_repl = """static CHyprColor configColor(Config::INTEGER color) {
     return CHyprColor{sc<uint64_t>(color)};
 }
 
-static SP<Render::ITexture> renderStrawhatButtonIcon(const std::string& icon, const CHyprColor& col, int pxSize) {
+static SP<Render::ITexture> renderMugiwaraButtonIcon(const std::string& icon, const CHyprColor& col, int pxSize) {
     const bool isClose = (icon == "×" || icon == "x" || icon == "X");
     const bool isMax   = (icon == "□" || icon == "+");
     const bool isMin   = (icon == "−" || icon == "-");
@@ -472,7 +472,7 @@ hov_repl = """        // check if hovering here
 
 icon_anchor = """            button.iconTex =
                 g_pHyprRenderer->renderText(button.icon, fgcol, std::round(button.size * 0.62 * scale), false, g_pGlobalState->config.barTextFont->value(), scaledButtonSize);"""
-icon_repl = """            button.iconTex = renderStrawhatButtonIcon(button.icon, fgcol, std::max(8, (int)std::round(scaledButtonSize)));
+icon_repl = """            button.iconTex = renderMugiwaraButtonIcon(button.icon, fgcol, std::max(8, (int)std::round(scaledButtonSize)));
             if (!button.iconTex)
                 button.iconTex =
                     g_pHyprRenderer->renderText(button.icon, fgcol, std::round(button.size * 0.62 * scale), false, g_pGlobalState->config.barTextFont->value(), scaledButtonSize);"""
@@ -759,50 +759,50 @@ inc_repl = """#include "globals.hpp"
 #include <hyprland/src/xwayland/XWayland.hpp>
 #endif
 
-static std::unordered_map<uintptr_t, CXDGDecoration*>     g_strawhatTlToDeco;
-static std::unordered_map<uintptr_t, uintptr_t>           g_strawhatResToTl;
-static std::unordered_map<uintptr_t, CHyprSignalListener> g_strawhatTlDestroyListeners;
-static std::unordered_set<uintptr_t>                      g_strawhatPreExistingWins;
+static std::unordered_map<uintptr_t, CXDGDecoration*>     g_mugiwaraTlToDeco;
+static std::unordered_map<uintptr_t, uintptr_t>           g_mugiwaraResToTl;
+static std::unordered_map<uintptr_t, CHyprSignalListener> g_mugiwaraTlDestroyListeners;
+static std::unordered_set<uintptr_t>                      g_mugiwaraPreExistingWins;
 
-static CFunctionHook* g_strawhatXdgDecoCtorHook    = nullptr;
-static CFunctionHook* g_strawhatXdgDecoResDtorHook = nullptr;
+static CFunctionHook* g_mugiwaraXdgDecoCtorHook    = nullptr;
+static CFunctionHook* g_mugiwaraXdgDecoResDtorHook = nullptr;
 
-using origStrawhatXdgDecoCtor    = void (*)(CXDGDecoration*, void*, wl_resource*);
-using origStrawhatXdgDecoResDtor = void (*)(CZxdgToplevelDecorationV1*);
+using origMugiwaraXdgDecoCtor    = void (*)(CXDGDecoration*, void*, wl_resource*);
+using origMugiwaraXdgDecoResDtor = void (*)(CZxdgToplevelDecorationV1*);
 
-static void hkStrawhatXdgDecoCtor(CXDGDecoration* thisptr, void* resPtr, wl_resource* toplevel) {
+static void hkMugiwaraXdgDecoCtor(CXDGDecoration* thisptr, void* resPtr, wl_resource* toplevel) {
     auto* rawRes = resPtr ? reinterpret_cast<SP<CZxdgToplevelDecorationV1>*>(resPtr)->get() : nullptr;
-    if (g_strawhatXdgDecoCtorHook && g_strawhatXdgDecoCtorHook->m_original)
-        ((origStrawhatXdgDecoCtor)g_strawhatXdgDecoCtorHook->m_original)(thisptr, resPtr, toplevel);
+    if (g_mugiwaraXdgDecoCtorHook && g_mugiwaraXdgDecoCtorHook->m_original)
+        ((origMugiwaraXdgDecoCtor)g_mugiwaraXdgDecoCtorHook->m_original)(thisptr, resPtr, toplevel);
     if (!thisptr || !toplevel)
         return;
     auto tl = CXDGToplevelResource::fromResource(toplevel);
     if (!tl)
         return;
     const uintptr_t tlKey = (uintptr_t)tl.get();
-    g_strawhatTlToDeco[tlKey] = thisptr;
+    g_mugiwaraTlToDeco[tlKey] = thisptr;
     if (rawRes)
-        g_strawhatResToTl[(uintptr_t)rawRes] = tlKey;
-    g_strawhatTlDestroyListeners[tlKey] = tl->m_events.destroy.listen([tlKey] {
-        g_strawhatTlToDeco.erase(tlKey);
-        g_strawhatTlDestroyListeners.erase(tlKey);
+        g_mugiwaraResToTl[(uintptr_t)rawRes] = tlKey;
+    g_mugiwaraTlDestroyListeners[tlKey] = tl->m_events.destroy.listen([tlKey] {
+        g_mugiwaraTlToDeco.erase(tlKey);
+        g_mugiwaraTlDestroyListeners.erase(tlKey);
     });
 }
 
-static void hkStrawhatXdgDecoResDtor(CZxdgToplevelDecorationV1* thisptr) {
+static void hkMugiwaraXdgDecoResDtor(CZxdgToplevelDecorationV1* thisptr) {
     if (thisptr) {
         const uintptr_t resKey = (uintptr_t)thisptr;
-        auto it = g_strawhatResToTl.find(resKey);
-        if (it != g_strawhatResToTl.end()) {
-            g_strawhatTlToDeco.erase(it->second);
-            g_strawhatResToTl.erase(it);
+        auto it = g_mugiwaraResToTl.find(resKey);
+        if (it != g_mugiwaraResToTl.end()) {
+            g_mugiwaraTlToDeco.erase(it->second);
+            g_mugiwaraResToTl.erase(it);
         }
     }
-    if (g_strawhatXdgDecoResDtorHook && g_strawhatXdgDecoResDtorHook->m_original)
-        ((origStrawhatXdgDecoResDtor)g_strawhatXdgDecoResDtorHook->m_original)(thisptr);
+    if (g_mugiwaraXdgDecoResDtorHook && g_mugiwaraXdgDecoResDtorHook->m_original)
+        ((origMugiwaraXdgDecoResDtor)g_mugiwaraXdgDecoResDtorHook->m_original)(thisptr);
 }
 
-static bool isStrawhatCsdWindow(PHLWINDOW window) {
+static bool isMugiwaraCsdWindow(PHLWINDOW window) {
     if (!window)
         return true;
 
@@ -811,7 +811,7 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
         return window->backend().traits().suggestsNoBorder;
 
     // 2. Wayland: windows already mapped before plugin loaded mid-session keep SSD bars
-    if (!g_strawhatXdgDecoCtorHook || g_strawhatPreExistingWins.contains((uintptr_t)window.get()))
+    if (!g_mugiwaraXdgDecoCtorHook || g_mugiwaraPreExistingWins.contains((uintptr_t)window.get()))
         return false;
 
     // 3. Standard Wayland xdg-decoration-unstable-v1 protocol detection
@@ -824,8 +824,8 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
     if (!tl)
         return false;
 
-    auto it = g_strawhatTlToDeco.find((uintptr_t)tl.get());
-    if (it == g_strawhatTlToDeco.end() || !it->second) {
+    auto it = g_mugiwaraTlToDeco.find((uintptr_t)tl.get());
+    if (it == g_mugiwaraTlToDeco.end() || !it->second) {
         // Client never bound zxdg_toplevel_decoration_v1 -> per Wayland spec, draws own CSD (GTK3/GTK4/libadwaita)
         return true;
     }
@@ -833,18 +833,18 @@ static bool isStrawhatCsdWindow(PHLWINDOW window) {
     return it->second->mostRecentlyRequested == ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
 }
 
-static CFunctionHook* g_strawhatDragBeginHook = nullptr;
-using origStrawhatDragBegin = void (*)(void*, SP<Layout::ITarget>, eMouseBindMode, std::optional<Layout::eRectCorner>, bool);
+static CFunctionHook* g_mugiwaraDragBeginHook = nullptr;
+using origMugiwaraDragBegin = void (*)(void*, SP<Layout::ITarget>, eMouseBindMode, std::optional<Layout::eRectCorner>, bool);
 
-static void hkStrawhatDragBegin(void* thisptr, SP<Layout::ITarget> target, eMouseBindMode mode, std::optional<Layout::eRectCorner> forcedEdge, bool exclusiveDeviceGrab) {
+static void hkMugiwaraDragBegin(void* thisptr, SP<Layout::ITarget> target, eMouseBindMode mode, std::optional<Layout::eRectCorner> forcedEdge, bool exclusiveDeviceGrab) {
     if (target) {
         if (auto w = target->window()) {
             if (Fullscreen::controller()->isFullscreen(w))
                 return;
         }
     }
-    if (g_strawhatDragBeginHook && g_strawhatDragBeginHook->m_original)
-        ((origStrawhatDragBegin)g_strawhatDragBeginHook->m_original)(thisptr, std::move(target), mode, forcedEdge, exclusiveDeviceGrab);
+    if (g_mugiwaraDragBeginHook && g_mugiwaraDragBeginHook->m_original)
+        ((origMugiwaraDragBegin)g_mugiwaraDragBeginHook->m_original)(thisptr, std::move(target), mode, forcedEdge, exclusiveDeviceGrab);
 }
 
 static void placeChildOrDraggedFloatingWindow(PHLWINDOW w) {
@@ -893,14 +893,14 @@ static void placeChildOrDraggedFloatingWindow(PHLWINDOW w) {
     }
 }
 
-static bool g_strawhatDragActive = false;
-static std::chrono::steady_clock::time_point g_strawhatLastDragSend{};
+static bool g_mugiwaraDragActive = false;
+static std::chrono::steady_clock::time_point g_mugiwaraLastDragSend{};
 
-static void sendStrawhatIpc(const std::string& msg) {
+static void sendMugiwaraIpc(const std::string& msg) {
     const char* xdg = std::getenv("XDG_RUNTIME_DIR");
     if (!xdg || !*xdg)
         return;
-    std::string path = std::string(xdg) + "/strawhat.sock";
+    std::string path = std::string(xdg) + "/mugiwara.sock";
     if (path.size() >= sizeof(sockaddr_un::sun_path))
         return;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -915,37 +915,37 @@ static void sendStrawhatIpc(const std::string& msg) {
     close(fd);
 }
 
-static std::unordered_map<uintptr_t, CHyprSignalListener> g_strawhatMinListeners;
+static std::unordered_map<uintptr_t, CHyprSignalListener> g_mugiwaraMinListeners;
 
-static void sendStrawhatMinimizeWindow(PHLWINDOW w) {
+static void sendMugiwaraMinimizeWindow(PHLWINDOW w) {
     if (!w || !w->backend().isMapped())
         return;
     const auto addr = std::format("0x{:x}", (uintptr_t)w.get());
-    sendStrawhatIpc("{\\"cmd\\":\\"window\\",\\"action\\":{\\"type\\":\\"minimize-id\\",\\"id\\":\\"" + addr + "\\"}}\\n");
+    sendMugiwaraIpc("{\\"cmd\\":\\"window\\",\\"action\\":{\\"type\\":\\"minimize-id\\",\\"id\\":\\"" + addr + "\\"}}\\n");
 }
 
-static void attachStrawhatMinimizeListener(PHLWINDOW window) {
+static void attachMugiwaraMinimizeListener(PHLWINDOW window) {
     if (!window)
         return;
     const uintptr_t key = (uintptr_t)window.get();
-    if (g_strawhatMinListeners.contains(key))
+    if (g_mugiwaraMinListeners.contains(key))
         return;
     PHLWINDOWREF weak = window;
-    g_strawhatMinListeners.emplace(
+    g_mugiwaraMinListeners.emplace(
         key,
         window->backend().m_events.stateRequest.listen([weak](const Desktop::View::SBackendStateRequest& req) {
             if (!req.minimized.value_or(false))
                 return;
             if (auto w = weak.lock())
-                sendStrawhatMinimizeWindow(w);
+                sendMugiwaraMinimizeWindow(w);
         }));
 }
 
 #ifndef NO_XWAYLAND
-static CFunctionHook* g_strawhatXwmHook = nullptr;
-using origStrawhatXwmClientMsg = void (*)(void*, xcb_client_message_event_t*);
+static CFunctionHook* g_mugiwaraXwmHook = nullptr;
+using origMugiwaraXwmClientMsg = void (*)(void*, xcb_client_message_event_t*);
 
-static PHLWINDOW findStrawhatX11Window(uint32_t xid) {
+static PHLWINDOW findMugiwaraX11Window(uint32_t xid) {
     if (xid == 0)
         return nullptr;
     for (auto& w : Desktop::windowState()->windows()) {
@@ -958,7 +958,7 @@ static PHLWINDOW findStrawhatX11Window(uint32_t xid) {
     return nullptr;
 }
 
-static void hkStrawhatXwmClientMessage(void* thisptr, xcb_client_message_event_t* e) {
+static void hkMugiwaraXwmClientMessage(void* thisptr, xcb_client_message_event_t* e) {
     if (e) {
         const auto moveAtom = HYPRATOMS["_NET_WM_MOVERESIZE"];
         if (moveAtom && e->type == moveAtom) {
@@ -968,7 +968,7 @@ static void hkStrawhatXwmClientMessage(void* thisptr, xcb_client_message_event_t
                     g_layoutManager->endDragTarget();
                 return;
             }
-            auto w = findStrawhatX11Window(e->window);
+            auto w = findMugiwaraX11Window(e->window);
             if (!w)
                 w = Desktop::focusState()->window();
             if (w && w->backend().isMapped() && !Fullscreen::controller()->isFullscreen(w) && g_layoutManager && w->layoutTarget()) {
@@ -995,12 +995,12 @@ static void hkStrawhatXwmClientMessage(void* thisptr, xcb_client_message_event_t
         }
         const auto chgAtom = HYPRATOMS["WM_CHANGE_STATE"];
         if (chgAtom && e->type == chgAtom && e->data.data32[0] == 3) {
-            if (auto w = findStrawhatX11Window(e->window))
-                sendStrawhatMinimizeWindow(w);
+            if (auto w = findMugiwaraX11Window(e->window))
+                sendMugiwaraMinimizeWindow(w);
         }
     }
-    if (g_strawhatXwmHook && g_strawhatXwmHook->m_original)
-        ((origStrawhatXwmClientMsg)g_strawhatXwmHook->m_original)(thisptr, e);
+    if (g_mugiwaraXwmHook && g_mugiwaraXwmHook->m_original)
+        ((origMugiwaraXwmClientMsg)g_mugiwaraXwmHook->m_original)(thisptr, e);
 }
 #endif"""
 
@@ -1016,25 +1016,25 @@ init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&
             if (dc->mode() != MBIND_MOVE || !dc->dragThresholdReached())
                 return;
             const auto now = std::chrono::steady_clock::now();
-            if (g_strawhatDragActive && std::chrono::duration_cast<std::chrono::milliseconds>(now - g_strawhatLastDragSend).count() < 25)
+            if (g_mugiwaraDragActive && std::chrono::duration_cast<std::chrono::milliseconds>(now - g_mugiwaraLastDragSend).count() < 25)
                 return;
-            g_strawhatLastDragSend = now;
-            g_strawhatDragActive = true;
+            g_mugiwaraLastDragSend = now;
+            g_mugiwaraDragActive = true;
             const auto pos = g_pInputManager->getMouseCoordsInternal();
-            sendStrawhatIpc(std::string("{\\"cmd\\":\\"drag_update\\",\\"x\\":") + std::to_string((int)pos.x) + ",\\"y\\":" + std::to_string((int)pos.y) + "}\\n");
+            sendMugiwaraIpc(std::string("{\\"cmd\\":\\"drag_update\\",\\"x\\":") + std::to_string((int)pos.x) + ",\\"y\\":" + std::to_string((int)pos.y) + "}\\n");
         });
         s_dragEndedListener = g_layoutManager->dragController()->m_events.ended.listen([] {
-            if (!g_strawhatDragActive)
+            if (!g_mugiwaraDragActive)
                 return;
-            g_strawhatDragActive = false;
-            sendStrawhatIpc("{\\"cmd\\":\\"drag_end\\"}\\n");
+            g_mugiwaraDragActive = false;
+            sendMugiwaraIpc("{\\"cmd\\":\\"drag_end\\"}\\n");
         });
     }
     static CHyprSignalListener s_destroyMinListener;
     s_destroyMinListener = Event::bus()->m_events.window.destroy.listen([](PHLWINDOWREF w) {
         if (auto p = w.lock()) {
-            g_strawhatMinListeners.erase((uintptr_t)p.get());
-            g_strawhatPreExistingWins.erase((uintptr_t)p.get());
+            g_mugiwaraMinListeners.erase((uintptr_t)p.get());
+            g_mugiwaraPreExistingWins.erase((uintptr_t)p.get());
         }
     });
     static CHyprSignalListener s_openPlaceListener;
@@ -1055,9 +1055,9 @@ init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&
         auto dragMatches = HyprlandAPI::findFunctionsByName(PHANDLE, "dragBegin");
         for (const auto& m : dragMatches) {
             if (m.demangled.find("CDragStateController::dragBegin") != std::string::npos) {
-                g_strawhatDragBeginHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatDragBegin);
-                if (g_strawhatDragBeginHook)
-                    g_strawhatDragBeginHook->hook();
+                g_mugiwaraDragBeginHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkMugiwaraDragBegin);
+                if (g_mugiwaraDragBeginHook)
+                    g_mugiwaraDragBeginHook->hook();
                 break;
             }
         }
@@ -1066,26 +1066,26 @@ init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&
         auto xdgCtorMatches = HyprlandAPI::findFunctionsByName(PHANDLE, "CXDGDecoration");
         for (const auto& m : xdgCtorMatches) {
             if (m.demangled.find("CXDGDecoration::CXDGDecoration(") != std::string::npos) {
-                g_strawhatXdgDecoCtorHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatXdgDecoCtor);
-                if (g_strawhatXdgDecoCtorHook)
-                    g_strawhatXdgDecoCtorHook->hook();
+                g_mugiwaraXdgDecoCtorHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkMugiwaraXdgDecoCtor);
+                if (g_mugiwaraXdgDecoCtorHook)
+                    g_mugiwaraXdgDecoCtorHook->hook();
                 break;
             }
         }
         auto xdgDtorMatches = HyprlandAPI::findFunctionsByName(PHANDLE, "CZxdgToplevelDecorationV1");
         for (const auto& m : xdgDtorMatches) {
             if (m.demangled.find("CZxdgToplevelDecorationV1::~CZxdgToplevelDecorationV1") != std::string::npos) {
-                g_strawhatXdgDecoResDtorHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatXdgDecoResDtor);
-                if (g_strawhatXdgDecoResDtorHook)
-                    g_strawhatXdgDecoResDtorHook->hook();
+                g_mugiwaraXdgDecoResDtorHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkMugiwaraXdgDecoResDtor);
+                if (g_mugiwaraXdgDecoResDtorHook)
+                    g_mugiwaraXdgDecoResDtorHook->hook();
                 break;
             }
         }
     }
     for (auto& w : Desktop::windowState()->windows()) {
         if (w && w->backend().isMapped()) {
-            g_strawhatPreExistingWins.insert((uintptr_t)w.get());
-            attachStrawhatMinimizeListener(w);
+            g_mugiwaraPreExistingWins.insert((uintptr_t)w.get());
+            attachMugiwaraMinimizeListener(w);
         }
     }
 #ifndef NO_XWAYLAND
@@ -1093,9 +1093,9 @@ init_repl = """static auto P5 = Event::bus()->m_events.config.reloaded.listen([&
         auto matches = HyprlandAPI::findFunctionsByName(PHANDLE, "handleClientMessage");
         for (const auto& m : matches) {
             if (m.demangled.find("CXWM::handleClientMessage") != std::string::npos) {
-                g_strawhatXwmHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkStrawhatXwmClientMessage);
-                if (g_strawhatXwmHook)
-                    g_strawhatXwmHook->hook();
+                g_mugiwaraXwmHook = HyprlandAPI::createFunctionHook(PHANDLE, m.address, (void*)&hkMugiwaraXwmClientMessage);
+                if (g_mugiwaraXwmHook)
+                    g_mugiwaraXwmHook->hook();
                 break;
             }
         }
@@ -1107,34 +1107,34 @@ newwin_anchor = """static void onNewWindow(PHLWINDOW window) {
 newwin_repl = """static void onNewWindow(PHLWINDOW window) {
     if (!window)
         return;
-    attachStrawhatMinimizeListener(window);
-    if (isStrawhatCsdWindow(window))
+    attachMugiwaraMinimizeListener(window);
+    if (isMugiwaraCsdWindow(window))
         return;
     if (true) {"""
 
 exit_anchor = '    Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->nobarRuleIdx);\n}'
 exit_repl = """    Desktop::Rule::windowEffects()->unregisterEffect(g_pGlobalState->nobarRuleIdx);
-    g_strawhatMinListeners.clear();
-    if (g_strawhatXdgDecoCtorHook) {
-        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXdgDecoCtorHook);
-        g_strawhatXdgDecoCtorHook = nullptr;
+    g_mugiwaraMinListeners.clear();
+    if (g_mugiwaraXdgDecoCtorHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_mugiwaraXdgDecoCtorHook);
+        g_mugiwaraXdgDecoCtorHook = nullptr;
     }
-    if (g_strawhatXdgDecoResDtorHook) {
-        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXdgDecoResDtorHook);
-        g_strawhatXdgDecoResDtorHook = nullptr;
+    if (g_mugiwaraXdgDecoResDtorHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_mugiwaraXdgDecoResDtorHook);
+        g_mugiwaraXdgDecoResDtorHook = nullptr;
     }
-    g_strawhatTlToDeco.clear();
-    g_strawhatResToTl.clear();
-    g_strawhatTlDestroyListeners.clear();
-    g_strawhatPreExistingWins.clear();
-    if (g_strawhatDragBeginHook) {
-        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatDragBeginHook);
-        g_strawhatDragBeginHook = nullptr;
+    g_mugiwaraTlToDeco.clear();
+    g_mugiwaraResToTl.clear();
+    g_mugiwaraTlDestroyListeners.clear();
+    g_mugiwaraPreExistingWins.clear();
+    if (g_mugiwaraDragBeginHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_mugiwaraDragBeginHook);
+        g_mugiwaraDragBeginHook = nullptr;
     }
 #ifndef NO_XWAYLAND
-    if (g_strawhatXwmHook) {
-        HyprlandAPI::removeFunctionHook(PHANDLE, g_strawhatXwmHook);
-        g_strawhatXwmHook = nullptr;
+    if (g_mugiwaraXwmHook) {
+        HyprlandAPI::removeFunctionHook(PHANDLE, g_mugiwaraXwmHook);
+        g_mugiwaraXwmHook = nullptr;
     }
 #endif
 }"""
@@ -1174,7 +1174,7 @@ install_binary
 if [[ "$INSTALL_OCR" -eq 1 ]]; then
   echo "==> Загрузка нейросетевых моделей PP-OCRv5 (${OCR_PACK})..."
   if ! "$BIN_DEST" ocr-install "$OCR_PACK"; then
-    echo "    [!] Не удалось скачать модели PP-OCRv5 (нет сети?). Повторите позже командой: strawhat ocr-install default"
+    echo "    [!] Не удалось скачать модели PP-OCRv5 (нет сети?). Повторите позже командой: mugiwara ocr-install default"
   fi
 fi
 
@@ -1191,15 +1191,15 @@ fi
 
 reload_compositor
 
-echo "==> Перезапуск демона strawhat..."
+echo "==> Перезапуск демона mugiwara..."
 ensure_compositor_env
 if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
   "$BIN_DEST" quit >/dev/null 2>&1 || true
   for _ in $(seq 1 15); do
-    pgrep -x strawhat >/dev/null 2>&1 || break
+    pgrep -x mugiwara >/dev/null 2>&1 || break
     sleep 0.1
   done
-  nohup "$BIN_DEST" daemon >/tmp/strawhat-daemon.log 2>&1 </dev/null &
+  nohup "$BIN_DEST" daemon >/tmp/mugiwara-daemon.log 2>&1 </dev/null &
   for _ in $(seq 1 30); do
     if "$BIN_DEST" status >/dev/null 2>&1; then
       break
@@ -1220,7 +1220,7 @@ fi
 
 cat <<EOF
 
-Готово! strawhat установлен и настроен:
+Готово! mugiwara установлен и настроен:
   Бинарник:   ${BIN_DEST}
   OCR-модели: ${DATA_DIR}/ocr
   Hyprbars:   ${HYPRBARS_DEST} (если собран)

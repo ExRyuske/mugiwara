@@ -20,7 +20,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = dispatch_cli(&args);
     if let Err(err) = result {
-        eprintln!("strawhat: {err}");
+        eprintln!("mugiwara: {err}");
         process::exit(1);
     }
 }
@@ -35,7 +35,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         "super" => send_and_print(&IpcCommand::SuperTap),
         "overview" => send_and_print(&IpcCommand::OpenOverview),
         "overview-ws" => {
-            let idx_str = args.get(1).ok_or("usage: strawhat overview-ws <index>")?;
+            let idx_str = args.get(1).ok_or("usage: mugiwara overview-ws <index>")?;
             let index: usize = idx_str
                 .parse()
                 .map_err(|_| format!("invalid workspace index '{idx_str}'"))?;
@@ -61,7 +61,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
                     "--same-app" => same_app = true,
                     other => {
                         return Err(format!(
-                            "usage: strawhat switcher [next|prev] [--hold] [--same-app] | click (got '{other}')"
+                            "usage: mugiwara switcher [next|prev] [--hold] [--same-app] | click (got '{other}')"
                         ));
                     }
                 }
@@ -86,21 +86,21 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
                     let id = args
                         .get(2)
                         .cloned()
-                        .ok_or("usage: strawhat window minimize-id <addr>")?;
+                        .ok_or("usage: mugiwara window minimize-id <addr>")?;
                     WindowAction::MinimizeId { id }
                 }
                 "close-id" => {
                     let id = args
                         .get(2)
                         .cloned()
-                        .ok_or("usage: strawhat window close-id <addr>")?;
+                        .ok_or("usage: mugiwara window close-id <addr>")?;
                     WindowAction::CloseId { id }
                 }
                 "maximize-id" => {
                     let id = args
                         .get(2)
                         .cloned()
-                        .ok_or("usage: strawhat window maximize-id <addr>")?;
+                        .ok_or("usage: mugiwara window maximize-id <addr>")?;
                     WindowAction::MaximizeId { id }
                 }
                 "snap-left" | "left" => WindowAction::SnapLeft,
@@ -127,7 +127,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
                 "close" => WindowAction::Close,
                 other => {
                     return Err(format!(
-                        "usage: strawhat window <maximize|restore-or-minimize|minimize-active|minimize-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close> (got '{other}')"
+                        "usage: mugiwara window <maximize|restore-or-minimize|minimize-active|minimize-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close> (got '{other}')"
                     ));
                 }
             };
@@ -138,7 +138,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             "out" => send_and_print(&IpcCommand::ZoomOut),
             "reset" => send_and_print(&IpcCommand::ZoomReset),
             other => Err(format!(
-                "usage: strawhat zoom <in|out|reset> (got '{other}')"
+                "usage: mugiwara zoom <in|out|reset> (got '{other}')"
             )),
         },
         "screenshot" => match args.get(1).map(String::as_str).unwrap_or("region") {
@@ -146,7 +146,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             "ocr" => send_and_print(&IpcCommand::ScreenshotOcr),
             "full" => send_and_print(&IpcCommand::ScreenshotFull),
             other => Err(format!(
-                "usage: strawhat screenshot [region|ocr|full] (got '{other}')"
+                "usage: mugiwara screenshot [region|ocr|full] (got '{other}')"
             )),
         },
         "ocr-full" => send_and_print(&IpcCommand::OcrFull),
@@ -154,7 +154,7 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             crate::i18n::set_language(&Config::load().language);
             let png_path = args
                 .get(1)
-                .ok_or("usage: strawhat ocr-worker <png-path> [langs]")?;
+                .ok_or("usage: mugiwara ocr-worker <png-path> [langs]")?;
             let langs = args.get(2).map(String::as_str).unwrap_or("auto");
             let text = ocr::run_ocr_file(std::path::Path::new(png_path), langs)?;
             print!("{text}");
@@ -171,12 +171,12 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
         "drag-update" => {
             let x: i32 = args
                 .get(1)
-                .ok_or("usage: strawhat drag-update <x> <y>")?
+                .ok_or("usage: mugiwara drag-update <x> <y>")?
                 .parse()
                 .map_err(|_| "invalid x coordinate")?;
             let y: i32 = args
                 .get(2)
-                .ok_or("usage: strawhat drag-update <x> <y>")?
+                .ok_or("usage: mugiwara drag-update <x> <y>")?
                 .parse()
                 .map_err(|_| "invalid y coordinate")?;
             send_and_print(&IpcCommand::DragUpdate { x, y })
@@ -207,14 +207,14 @@ fn dispatch_cli(args: &[String]) -> Result<(), String> {
             setup::run_setup(&resolved_mode, apply)
         }
         "version" | "-V" | "--version" => {
-            println!("strawhat {}", env!("CARGO_PKG_VERSION"));
+            println!("mugiwara {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "help" | "-h" | "--help" => {
             print_help();
             Ok(())
         }
-        other => Err(format!("unknown command '{other}'. Run `strawhat --help`.")),
+        other => Err(format!("unknown command '{other}'. Run `mugiwara --help`.")),
     }
 }
 
@@ -275,7 +275,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
                 }
                 i += 1;
             }
-            let bg = bg.ok_or("usage: strawhat wallpaper set <id|path> [--monitor NAME]")?;
+            let bg = bg.ok_or("usage: mugiwara wallpaper set <id|path> [--monitor NAME]")?;
             let mut cfg = Config::load();
             cfg.wallpaper_engine.enabled = true;
             if let Some(m) = monitor {
@@ -314,7 +314,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
         "import" => {
             let path = args
                 .get(1)
-                .ok_or("usage: strawhat wallpaper import <file|dir>")?;
+                .ok_or("usage: mugiwara wallpaper import <file|dir>")?;
             let item = wallpaper_engine::import_local_wallpaper(std::path::Path::new(path))?;
             let mut cfg = Config::load();
             cfg.wallpaper_engine.enabled = true;
@@ -328,7 +328,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
         }
         "remove" | "delete" => {
             if args.len() < 2 {
-                return Err("usage: strawhat wallpaper remove <id>...".to_string());
+                return Err("usage: mugiwara wallpaper remove <id>...".to_string());
             }
             let mut cfg = Config::load();
             let mut changed = false;
@@ -376,7 +376,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "props" => {
-            let id = args.get(1).ok_or("usage: strawhat wallpaper props <id|path>")?;
+            let id = args.get(1).ok_or("usage: mugiwara wallpaper props <id|path>")?;
             let item = wallpaper_engine::find_item(id)
                 .ok_or_else(|| format!("wallpaper not found: {id}"))?;
             if item.properties.is_empty() {
@@ -452,7 +452,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
             }
             cfg.save()?;
             let _ = send_command(&IpcCommand::WallpaperReload);
-            println!("Synced Wallpaper Engine config.json -> strawhat.");
+            println!("Synced Wallpaper Engine config.json -> mugiwara.");
             Ok(())
         }
         "stop" => {
@@ -466,7 +466,7 @@ fn handle_wallpaper_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "usage: strawhat wallpaper <list|set <id|path> [--monitor M]|import <path>|remove <id>...|workshop [id]|stop|status|sync|ui|install-engine|props <id>> (got '{other}')"
+            "usage: mugiwara wallpaper <list|set <id|path> [--monitor M]|import <path>|remove <id>...|workshop [id]|stop|status|sync|ui|install-engine|props <id>> (got '{other}')"
         )),
     }
 }
@@ -490,29 +490,29 @@ fn send_and_print(cmd: &IpcCommand) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        r#"strawhat {} — universal pure-Rust Wayland desktop UX daemon
+        r#"mugiwara {} — universal pure-Rust Wayland desktop UX daemon
 
 USAGE:
-    strawhat daemon                          Start background daemon (0% idle CPU)
-    strawhat super                           Handle SUPER tap (1x Overview, 2x App Grid)
-    strawhat overview                        Open multi-workspace overview + search
-    strawhat overview-ws <index>             Open overview focused on workspace index
-    strawhat apps                            Open installed applications grid
-    strawhat switcher [next|prev] [--hold] [--same-app]  Switch windows (Alt+Tab or SUPER+~)
-    strawhat app-switcher [next|prev] [--hold]           Switch windows of active app
-    strawhat search <query>                  Open search overlay with query
-    strawhat close                           Close active overlay
-    strawhat window <action>                 Window control: maximize|restore-or-minimize|minimize-active|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
-    strawhat zoom <in|out|reset>             Zoom toward cursor
-    strawhat screenshot [region|ocr|full]    Capture/draw/OCR -> clipboard + folder
-    strawhat ocr-full                        Run multilingual OCR on full screen
-    strawhat ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
-    strawhat ocr-worker <png> [langs]        Internal subprocess OCR runner
-    strawhat wallpaper <list|set|import|remove|workshop|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine natively
-    strawhat status                          Show daemon status & active protocols
-    strawhat setup [--apply] [--mode floating|tiling]
-    strawhat quit                            Stop running daemon
-    strawhat -V, --version                   Print version"#,
+    mugiwara daemon                          Start background daemon (0% idle CPU)
+    mugiwara super                           Handle SUPER tap (1x Overview, 2x App Grid)
+    mugiwara overview                        Open multi-workspace overview + search
+    mugiwara overview-ws <index>             Open overview focused on workspace index
+    mugiwara apps                            Open installed applications grid
+    mugiwara switcher [next|prev] [--hold] [--same-app]  Switch windows (Alt+Tab or SUPER+~)
+    mugiwara app-switcher [next|prev] [--hold]           Switch windows of active app
+    mugiwara search <query>                  Open search overlay with query
+    mugiwara close                           Close active overlay
+    mugiwara window <action>                 Window control: maximize|restore-or-minimize|minimize-active|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
+    mugiwara zoom <in|out|reset>             Zoom toward cursor
+    mugiwara screenshot [region|ocr|full]    Capture/draw/OCR -> clipboard + folder
+    mugiwara ocr-full                        Run multilingual OCR on full screen
+    mugiwara ocr-install [default|all|...]   Download PP-OCRv5 neural OCR models
+    mugiwara ocr-worker <png> [langs]        Internal subprocess OCR runner
+    mugiwara wallpaper <list|set|import|remove|workshop|stop|status|sync|ui|install-engine|props>  Manage Wallpaper Engine natively
+    mugiwara status                          Show daemon status & active protocols
+    mugiwara setup [--apply] [--mode floating|tiling]
+    mugiwara quit                            Stop running daemon
+    mugiwara -V, --version                   Print version"#,
         env!("CARGO_PKG_VERSION")
     );
 }

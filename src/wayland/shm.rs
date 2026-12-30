@@ -85,7 +85,7 @@ impl ShmBuffer {
             return Err("zero-sized shm buffer".to_string());
         }
 
-        let fd = memfd_create(c"strawhat-shm", MemfdFlags::CLOEXEC)
+        let fd = memfd_create(c"mugiwara-shm", MemfdFlags::CLOEXEC)
             .map_err(|e| format!("memfd_create failed: {e}"))?;
         ftruncate(&fd, byte_len as u64).map_err(|e| format!("ftruncate failed: {e}"))?;
         let mmap =

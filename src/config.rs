@@ -323,13 +323,13 @@ impl Default for Config {
 pub fn ocr_models_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("strawhat").join("ocr");
+            return PathBuf::from(xdg).join("mugiwara").join("ocr");
         }
     }
     home_dir()
         .join(".local")
         .join("share")
-        .join("strawhat")
+        .join("mugiwara")
         .join("ocr")
 }
 
@@ -337,12 +337,12 @@ impl Config {
     pub fn config_path() -> PathBuf {
         if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("strawhat").join("config.json");
+                return PathBuf::from(xdg).join("mugiwara").join("config.json");
             }
         }
         home_dir()
             .join(".config")
-            .join("strawhat")
+            .join("mugiwara")
             .join("config.json")
     }
 
@@ -353,7 +353,7 @@ impl Config {
         };
         serde_json::from_str(&content).unwrap_or_else(|err| {
             eprintln!(
-                "strawhat: warning: failed to parse {}: {err}; using defaults",
+                "mugiwara: warning: failed to parse {}: {err}; using defaults",
                 path.display()
             );
             Self::default()

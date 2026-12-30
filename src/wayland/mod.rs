@@ -800,7 +800,7 @@ impl AppState {
         self.open_overlay_surface(
             qh,
             eq,
-            "strawhat-overview",
+            "mugiwara-overview",
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
@@ -863,7 +863,7 @@ impl AppState {
         self.open_overlay_surface(
             qh,
             eq,
-            "strawhat-settings",
+            "mugiwara-settings",
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
@@ -1237,7 +1237,7 @@ impl AppState {
         self.open_overlay_surface(
             qh,
             eq,
-            "strawhat-switcher",
+            "mugiwara-switcher",
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Default);
@@ -1363,7 +1363,7 @@ impl AppState {
         self.open_overlay_surface(
             qh,
             eq,
-            "strawhat-screenshot",
+            "mugiwara-screenshot",
             zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive,
         )?;
         self.set_cursor_shape(wp_cursor_shape_device_v1::Shape::Crosshair);
@@ -3449,15 +3449,14 @@ impl AppState {
                     partial_ok,
                 );
                 if partial_ok {
-                    if let Some(cur) = state.panel_rect {
-                        let pad = (22.0 * ui_scale).ceil();
-                        damage = Some(DamageRect {
-                            x: (cur.x - pad).floor().max(0.0) as u32,
-                            y: (cur.y - pad).floor().max(0.0) as u32,
-                            w: (cur.w + pad * 2.0).ceil().max(1.0) as u32,
-                            h: (cur.h + pad * 2.0).ceil().max(1.0) as u32,
-                        });
-                    }
+                    let (dx, dy, dw, dh) =
+                        state.partial_clear_bounds(pw as f32, ph as f32, ui_scale);
+                    damage = Some(DamageRect {
+                        x: dx as u32,
+                        y: dy as u32,
+                        w: dw.max(1.0) as u32,
+                        h: dh.max(1.0) as u32,
+                    });
                 }
                 self.last_overlay_panel_rect = state.panel_rect;
             }
@@ -3816,7 +3815,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
             16.0 / 10.0
         };
 
-    // Always-on conflict-free Wallpaper Engine initialization (preserves Strawhat's choice if set).
+    // Always-on conflict-free Wallpaper Engine initialization (preserves Mugiwara's choice if set).
     state.init_wpe_on_startup();
 
     // Prewarm wallpaper derivatives and app icons on a background thread.
@@ -3842,7 +3841,7 @@ pub fn run_daemon(config: Config) -> Result<(), String> {
     });
 
     eprintln!(
-        "strawhat daemon ready: compositor={} outputs={} apps={} sock={}",
+        "mugiwara daemon ready: compositor={} outputs={} apps={} sock={}",
         state.compositor_backend.name(),
         state.outputs.len(),
         state.apps.apps().len(),

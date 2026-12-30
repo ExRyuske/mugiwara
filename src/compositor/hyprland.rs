@@ -212,7 +212,7 @@ impl HyprlandBackend {
     }
 }
 
-/// Modifier keysyms released on an active XWayland client before Strawhat takes
+/// Modifier keysyms released on an active XWayland client before Mugiwara takes
 /// exclusive keyboard focus so remote-desktop apps like Citrix do not keep modifiers stuck.
 const XWAYLAND_MODIFIER_KEYS: [&str; 8] = [
     "Super_L",

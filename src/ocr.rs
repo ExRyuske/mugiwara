@@ -544,8 +544,8 @@ pub fn run_ocr_file(png_path: &Path, preferred_langs: &str) -> Result<String, St
     let available = installed_packs(&models_dir);
     if available.is_empty() {
         return Err(crate::i18n::tr(
-            "модели PP-OCRv5 не установлены. Запустите: strawhat ocr-install default",
-            "PP-OCRv5 models are not installed. Run: strawhat ocr-install default",
+            "модели PP-OCRv5 не установлены. Запустите: mugiwara ocr-install default",
+            "PP-OCRv5 models are not installed. Run: mugiwara ocr-install default",
         )
         .to_string());
     }
@@ -559,13 +559,13 @@ pub fn run_ocr(pixmap: &Pixmap, preferred_langs: &str) -> Result<String, String>
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = base_dir.join(format!("strawhat-ocr-{}-{seq}.png", std::process::id()));
+    let tmp_path = base_dir.join(format!("mugiwara-ocr-{}-{seq}.png", std::process::id()));
     fs::write(&tmp_path, &png_bytes)
         .map_err(|e| format!("failed to write temp OCR PNG {}: {e}", tmp_path.display()))?;
     let _guard = TempFileGuard(tmp_path.clone());
 
     let exe = std::env::current_exe()
-        .map_err(|e| format!("failed to locate strawhat binary for OCR worker: {e}"))?;
+        .map_err(|e| format!("failed to locate mugiwara binary for OCR worker: {e}"))?;
     let output = Command::new(exe)
         .arg("ocr-worker")
         .arg(&tmp_path)
@@ -604,7 +604,7 @@ pub fn notify_ocr(text: &str) {
         s
     };
     let _ = Command::new("notify-send")
-        .args(["-a", "Strawhat", "-i", "edit-copy", summary, &preview])
+        .args(["-a", "Mugiwara", "-i", "edit-copy", summary, &preview])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -571,6 +571,19 @@ pub fn fill_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Col
     pixmap.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
+pub fn fill_rect_replace(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    let Some(rect) = Rect::from_xywh(x, y, w, h) else {
+        return;
+    };
+    let mut paint = Paint {
+        blend_mode: tiny_skia::BlendMode::Source,
+        anti_alias: false,
+        ..Paint::default()
+    };
+    paint.set_color(color);
+    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+}
+
 pub fn fill_rounded_rect(
     pixmap: &mut Pixmap,
     x: f32,

@@ -139,24 +139,24 @@ jobs:
       - name: Verify binary
         run: |
           set -e
-          bin="target/${{ matrix.target }}/release/strawhat"
+          bin="target/${{ matrix.target }}/release/mugiwara"
           "$bin" --version
           file "$bin"
       - name: Package archive
         run: |
           set -e
-          pkg="strawhat-linux-${{ matrix.arch }}"
+          pkg="mugiwara-linux-${{ matrix.arch }}"
           mkdir -p "dist/stage/$pkg"
-          cp "target/${{ matrix.target }}/release/strawhat" "dist/stage/$pkg/strawhat"
+          cp "target/${{ matrix.target }}/release/mugiwara" "dist/stage/$pkg/mugiwara"
           cp install.sh "dist/stage/$pkg/install.sh"
           cp LICENSE README.md README.ru.md "dist/stage/$pkg/"
           cp assets/fonts/LICENSE-DejaVu.txt "dist/stage/$pkg/LICENSE-DejaVu.txt"
-          tar -C "dist/stage/$pkg" -czf "dist/${pkg}.tar.gz" strawhat install.sh LICENSE README.md README.ru.md LICENSE-DejaVu.txt
+          tar -C "dist/stage/$pkg" -czf "dist/${pkg}.tar.gz" mugiwara install.sh LICENSE README.md README.ru.md LICENSE-DejaVu.txt
           rm -rf dist/stage
           (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
         with:
-          name: strawhat-${{ matrix.arch }}
+          name: mugiwara-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
           retention-days: 1
@@ -178,7 +178,7 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
       - uses: actions/download-artifact@v8
         with:
-          pattern: strawhat-*
+          pattern: mugiwara-*
           path: dist
           merge-multiple: true
       - name: Commit version and tag

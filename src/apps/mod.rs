@@ -523,7 +523,7 @@ pub fn launch_app(app: &DesktopApp) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Detach into its own session so launched apps outlive strawhat.
+    // Detach into its own session so launched apps outlive mugiwara.
     unsafe {
         cmd.pre_exec(|| {
             let _ = rustix::process::setsid();

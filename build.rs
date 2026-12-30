@@ -7,7 +7,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CC");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR not set"));
-    let out_so = out_dir.join("libstrawhat_wpe_shim.so");
+    let out_so = out_dir.join("libmugiwara_wpe_shim.so");
 
     let cc = env::var("CC")
         .ok()

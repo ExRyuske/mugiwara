@@ -189,7 +189,7 @@ impl AppState {
         self.wpe_steam_config_path = crate::wallpaper_engine::steam_wpe_config_path();
         if let Some(cfg_path) = self.wpe_steam_config_path.clone() {
             if !self.config.wallpaper_engine.bg.is_empty() {
-                // Keep Strawhat's own selection; snapshot Steam config so only future edits sync in.
+                // Keep Mugiwara's own selection; snapshot Steam config so only future edits sync in.
                 if let (Ok(meta), Ok(bytes)) =
                     (std::fs::metadata(&cfg_path), std::fs::read(&cfg_path))
                 {
@@ -626,7 +626,7 @@ impl AppState {
                             }
                         }
                         Err(err) => {
-                            eprintln!("strawhat: wallpaper apply failed: {err}");
+                            eprintln!("mugiwara: wallpaper apply failed: {err}");
                             if gen == latest_gen {
                                 self.wpe_child_pid = None;
                                 if let ActiveMode::Settings(st) = &mut self.active_mode {

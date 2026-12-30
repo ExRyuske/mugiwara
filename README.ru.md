@@ -1,4 +1,4 @@
-# strawhat
+# mugiwara
 
 Универсальный лёгкий демон и CLI-утилита на **Rust** для Wayland-композиторов — постепенно вырастает из слоя UX поверх Hyprland в основу собственного Linux DE / оболочки рабочего стола.
 
@@ -9,21 +9,21 @@
 Из GitHub Releases:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ExRyuske/mugiwara/main/install.sh | bash
 ```
 
 Скрипт [install.sh](install.sh) автоматически:
-1. Устанавливает бинарник в `~/.local/bin/strawhat` (берёт свежую локальную сборку, бинарник рядом со скриптом или скачивает релиз `strawhat-linux-<arch>.tar.gz` с проверкой SHA-256; с `--from-source` собирает через `cargo build --release`).
-2. Скачивает мультиязычные нейросетевые модели **PP-OCRv5** (`eslav`, `latin`, `cjk`) в `~/.local/share/strawhat/ocr/`.
-3. На **Hyprland** в режиме `floating` компилирует пропатченный плагин **hyprbars** в `~/.local/lib/strawhat/hyprbars.so` (векторные Cairo-иконки `− □ ×`, точный `%WIN%`, живой Aero Snap через `DragController`, защита от перетаскивания полноэкранных окон `SUPER+ЛКМ/ПКМ`, исправление залипания кликов при потере фокуса/сворачивании, работа кнопок поверх fullscreen-окон вроде Citrix, умное размещение отделённых/дочерних плавающих панелей вроде OBS рядом с курсором и `refocus()` при переключении fullscreen/floating) и отключает `suppress-maximize-events` в `windowrules.lua` (с бэкапом).
-4. Применяет конфиг (`strawhat setup --apply`), перезагружает композитор и перезапускает демон.
+1. Устанавливает бинарник в `~/.local/bin/mugiwara` (берёт свежую локальную сборку, бинарник рядом со скриптом или скачивает релиз `mugiwara-linux-<arch>.tar.gz` с проверкой SHA-256; с `--from-source` собирает через `cargo build --release`).
+2. Скачивает мультиязычные нейросетевые модели **PP-OCRv5** (`eslav`, `latin`, `cjk`) в `~/.local/share/mugiwara/ocr/`.
+3. На **Hyprland** в режиме `floating` компилирует пропатченный плагин **hyprbars** в `~/.local/lib/mugiwara/hyprbars.so` (векторные Cairo-иконки `− □ ×`, точный `%WIN%`, живой Aero Snap через `DragController`, защита от перетаскивания полноэкранных окон `SUPER+ЛКМ/ПКМ`, исправление залипания кликов при потере фокуса/сворачивании, работа кнопок поверх fullscreen-окон вроде Citrix, умное размещение отделённых/дочерних плавающих панелей вроде OBS рядом с курсором и `refocus()` при переключении fullscreen/floating) и отключает `suppress-maximize-events` в `windowrules.lua` (с бэкапом).
+4. Применяет конфиг (`mugiwara setup --apply`), перезагружает композитор и перезапускает демон.
 
-Опции: `--mode floating|tiling`, `--ocr-all` (добавить `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Переменная `STRAWHAT_REPO` переопределяет репозиторий (по умолчанию `ExRyuske/strawhat`).
+Опции: `--mode floating|tiling`, `--ocr-all` (добавить `korean`), `--no-ocr-models`, `--no-hyprbars`, `--from-source`, `--uninstall`. Переменная `MUGIWARA_REPO` переопределяет репозиторий (по умолчанию `ExRyuske/mugiwara`).
 
 Удаление с восстановлением резервных копий конфигов:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/ExRyuske/mugiwara/main/install.sh | bash -s -- --uninstall
 ```
 
 ## Архитектура
@@ -44,40 +44,40 @@ curl -fsSL https://raw.githubusercontent.com/ExRyuske/strawhat/main/install.sh |
    - `ALT + Tab` / `ALT + Shift + Tab`: визуальный свитчер в стиле Windows с плотными отступами и кнопкой закрытия `×` на карточке.
    - `SUPER + ~` / `SUPER + Shift + ~` (привязаны по физическому `code:49`, работают одинаково на EN `~` и RU `Ё`): переключение окон только **активного приложения** со счётчиком (`App (1/3)`).
 3. **Стабильное управление плавающими и оконными режимами**
-   - Правило `strawhat-float-default` применяется только к непустым классам (`^.+$`), не ломая XWayland drag/tooltip окна.
+   - Правило `mugiwara-float-default` применяется только к непустым классам (`^.+$`), не ломая XWayland drag/tooltip окна.
    - При возврате в оконный/тайлинг-режим явно выставляются `follow_mouse = 1`, `float_switch_override_focus = 1` и `mouse_refocus = true`, чтобы окна продолжали нормально реагировать на клики.
    - Протокольное определение CSD/SSD: **кнопки `− □ ×` определяются через `xdg-decoration-unstable-v1` (Wayland) и `_MOTIF_WM_HINTS` (XWayland)** без захардкоженного списка приложений (ручные исключения можно задать в `csd_skip_classes`).
    - Защита от перетаскивания полноэкранных окон (`SUPER + ЛКМ/ПКМ`), сохранение fullscreen при сворачивании (включая Citrix/wfica), `on_focus_under_fullscreen = 1` (клики не выдёргивают фоновое окно поверх fullscreen), `cursor:no_warps = true` (курсор не телепортируется при сворачивании) и открытие дочерних/отделённых панелей (например, OBS) рядом с курсором с передачей перетаскивания композитору.
 4. **Совместимость с Wallpaper Engine (`linux-wallpaperengine`)**
-   - Весь рендеринг Wallpaper Engine (`Scene`, `Video`, `Web`, `Image`) выполняется исключительно через **`linux-wallpaperengine`** (установка: `strawhat wallpaper install-engine`) с автоматическим пробросом `--assets-dir`, `--fps`, `--volume`/`--silent`, `--scaling`, `--no-fullscreen-pause`, `--set-property` и `--screen-root` по мониторам.
-   - **Мост к `config.json` Steam Wallpaper Engine**: сканирует библиотеки Steam, переводит Proton-пути (`Z:\`, `C:\`), читает метаданные `project.json`, запускает официальный интерфейс Wallpaper Engine (`strawhat wallpaper ui`) и умеет автоматически синхронизировать изменения (`sync_steam_ui`).
+   - Весь рендеринг Wallpaper Engine (`Scene`, `Video`, `Web`, `Image`) выполняется исключительно через **`linux-wallpaperengine`** (установка: `mugiwara wallpaper install-engine`) с автоматическим пробросом `--assets-dir`, `--fps`, `--volume`/`--silent`, `--scaling`, `--no-fullscreen-pause`, `--set-property` и `--screen-root` по мониторам.
+   - **Мост к `config.json` Steam Wallpaper Engine**: сканирует библиотеки Steam, переводит Proton-пути (`Z:\`, `C:\`), читает метаданные `project.json`, запускает официальный интерфейс Wallpaper Engine (`mugiwara wallpaper ui`) и умеет автоматически синхронизировать изменения (`sync_steam_ui`).
 5. **Настройки (3 вкладки) и локализация (`Авто | EN | RU`)**
-   - `strawhat settings [general|shortcuts|wallpapers]`: **Общие** (язык и тумблеры всех изменений), **Горячие клавиши** (интерактивная запись) и **Обои** (прослойка совместимости со Steam Wallpaper Engine — читает настройки прямо из `config.json` самого WE, автосинхронизация, запуск Steam UI, рендеринг через `linux-wallpaperengine`).
+   - `mugiwara settings [general|shortcuts|wallpapers]`: **Общие** (язык и тумблеры всех изменений), **Горячие клавиши** (интерактивная запись) и **Обои** (прослойка совместимости со Steam Wallpaper Engine — читает настройки прямо из `config.json` самого WE, автосинхронизация, запуск Steam UI, рендеринг через `linux-wallpaperengine`).
 6. **Плавный зум к курсору (`SUPER + колесо`)**
    - Мгновенный Lua-зум в Hyprland (`zoom_detached_camera = true`), `SUPER + СКМ` сбрасывает в `1.0`.
 7. **Скриншоты и нейросетевой OCR (`SUPER + Shift + S` / `SUPER + Shift + T`)**
-   - Перетаскиваемая иконочная панель с аннотациями и чистый Rust **PP-OCRv5** (`eslav`, `latin`, `cjk`, опционально `korean`) в подпроцессе `strawhat ocr-worker`.
+   - Перетаскиваемая иконочная панель с аннотациями и чистый Rust **PP-OCRv5** (`eslav`, `latin`, `cjk`, опционально `korean`) в подпроцессе `mugiwara ocr-worker`.
 
 ## Основные команды CLI
 
 ```text
-strawhat daemon                                      Запуск фонового демона (0% CPU в простое)
-strawhat super                                       Цикл SUPER (Overview -> App Grid -> закрыть)
-strawhat overview / overview-ws <index> / apps       Обзор столов или сетка приложений
-strawhat settings                                    Открыть настройки (3 вкладки)
-strawhat switcher [next|prev] [--hold] [--same-app]  Переключение окон (Alt+Tab или SUPER+~)
-strawhat app-switcher [next|prev] [--hold]           Переключение окон активного приложения
-strawhat search <запрос> / close                     Поиск или закрытие оверлея
-strawhat window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
-strawhat zoom <in|out|reset>                         Масштабирование к курсору
-strawhat screenshot [region|ocr|full]                Скриншот / аннотации / OCR
-strawhat ocr-full / ocr-install [default|all|...]    OCR всего экрана / установка PP-OCRv5
-strawhat wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Управление Wallpaper Engine через linux-wallpaperengine
-strawhat setup [--apply] [--mode floating|tiling]
-strawhat status / quit / -V, --version
+mugiwara daemon                                      Запуск фонового демона (0% CPU в простое)
+mugiwara super                                       Цикл SUPER (Overview -> App Grid -> закрыть)
+mugiwara overview / overview-ws <index> / apps       Обзор столов или сетка приложений
+mugiwara settings                                    Открыть настройки (3 вкладки)
+mugiwara switcher [next|prev] [--hold] [--same-app]  Переключение окон (Alt+Tab или SUPER+~)
+mugiwara app-switcher [next|prev] [--hold]           Переключение окон активного приложения
+mugiwara search <запрос> / close                     Поиск или закрытие оверлея
+mugiwara window <action>                             maximize|restore-or-minimize|minimize-active|minimize-id|maximize-id|close-id|snap-left|snap-right|snap-zone|snap-at-cursor|center|cycle|close
+mugiwara zoom <in|out|reset>                         Масштабирование к курсору
+mugiwara screenshot [region|ocr|full]                Скриншот / аннотации / OCR
+mugiwara ocr-full / ocr-install [default|all|...]    OCR всего экрана / установка PP-OCRv5
+mugiwara wallpaper <list|set|stop|status|sync|ui|install-engine|props>  Управление Wallpaper Engine через linux-wallpaperengine
+mugiwara setup [--apply] [--mode floating|tiling]
+mugiwara status / quit / -V, --version
 ```
 
-Нацелен на современный **Hyprland Lua** (`~/.config/hypr/config/strawhat.lua`, IPC `eval hl.*`) и современные протоколы Wayland.
+Нацелен на современный **Hyprland Lua** (`~/.config/hypr/config/mugiwara.lua`, IPC `eval hl.*`) и современные протоколы Wayland.
 
 ## Лицензия
 

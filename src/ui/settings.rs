@@ -2,8 +2,8 @@ use crate::config::{Config, WpePlaybackAction};
 use crate::i18n::tr;
 use crate::ui::draw::{
     draw_check_icon, draw_close_icon, draw_gear_icon, draw_pixmap_cover_rounded_fast,
-    draw_search_icon, draw_shadow_rounded_rect, fill_rect, fill_rounded_rect, stroke_rounded_rect,
-    theme, TextRenderer,
+    draw_search_icon, draw_shadow_rounded_rect, fill_rect, fill_rect_replace, fill_rounded_rect,
+    stroke_rounded_rect, theme, TextRenderer,
 };
 use crate::ui::overview::{ease_out_quart, RectF};
 use crate::wallpaper_engine::{self, WpeItem, WpeItemSource, WpeProperty, WpePropertyKind};
@@ -347,25 +347,12 @@ impl SettingsState {
     }
 
     pub fn modal_bounds(&self, sw: f32, sh: f32, s: f32) -> (f32, f32, f32, f32) {
-        let (base_w, base_h) = if self.tab == SettingsTab::Wallpapers {
-            (
-                (sw * 0.78)
-                    .clamp(680.0 * s, 960.0 * s)
-                    .min((sw - 36.0 * s).max(320.0)),
-                (sh * 0.86)
-                    .clamp(520.0 * s, 780.0 * s)
-                    .min((sh - 36.0 * s).max(320.0)),
-            )
-        } else {
-            (
-                (sw * 0.68)
-                    .clamp(620.0 * s, 820.0 * s)
-                    .min((sw - 36.0 * s).max(320.0)),
-                (sh * 0.82)
-                    .clamp(480.0 * s, 720.0 * s)
-                    .min((sh - 36.0 * s).max(320.0)),
-            )
-        };
+        let base_w = (sw * 0.78)
+            .clamp(680.0 * s, 960.0 * s)
+            .min((sw - 36.0 * s).max(320.0));
+        let base_h = (sh * 0.86)
+            .clamp(520.0 * s, 780.0 * s)
+            .min((sh - 36.0 * s).max(320.0));
         let ease = ease_out_quart(self.anim_progress.clamp(0.0, 1.0));
         let pop = 0.97 + 0.03 * ease;
         let pw = base_w * pop;
@@ -373,6 +360,16 @@ impl SettingsState {
         let px = (sw - pw) * 0.5;
         let py = (sh - ph) * 0.5;
         (px, py, pw, ph)
+    }
+
+    pub fn partial_clear_bounds(&self, sw: f32, sh: f32, s: f32) -> (f32, f32, f32, f32) {
+        let (px, py, pw, ph) = self.modal_bounds(sw, sh, s);
+        let pad = (24.0 * s.max(1.0)).ceil();
+        let x0 = (px - pad).floor().max(0.0);
+        let y0 = (py - pad).floor().max(0.0);
+        let x1 = (px + pw + pad).ceil().min(sw);
+        let y1 = (py + ph + pad).ceil().min(sh);
+        (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
     }
 
     pub fn render(
@@ -398,15 +395,8 @@ impl SettingsState {
         let dim_col = Color::from_rgba8(8, 10, 15, (152.0 * ease).round() as u8);
 
         if partial_panel_only {
-            let pad = (22.0 * ps).ceil();
-            fill_rect(
-                pixmap,
-                (px - pad).max(0.0),
-                (py - pad).max(0.0),
-                (pw + pad * 2.0).min(sw),
-                (ph + pad * 2.0).min(sh),
-                dim_col,
-            );
+            let (cx, cy, cw, ch) = self.partial_clear_bounds(sw, sh, s);
+            fill_rect_replace(pixmap, cx, cy, cw, ch, dim_col);
         } else {
             pixmap.fill(dim_col);
         }
@@ -1567,8 +1557,8 @@ impl SettingsState {
                 Color::from_rgba8(220, 148, 42, 130),
             );
             let msg = tr(
-                "Установите движок: strawhat wallpaper install-engine",
-                "Install engine: strawhat wallpaper install-engine",
+                "Установите движок: mugiwara wallpaper install-engine",
+                "Install engine: mugiwara wallpaper install-engine",
             );
             let disp = text.ellipsize(msg, eff_w - 24.0 * ps, 11.5 * ps, false);
             text.draw(
@@ -3829,5 +3819,42 @@ mod tests {
         assert!((v - 1.0).abs() < 1e-6);
         assert_eq!(format_slider_val(1.5, 0.5), "1.5");
         assert_eq!(format_slider_val(2.0, 1.0), "2");
+    }
+
+    #[test]
+    fn settings_tabs_keep_fixed_bounds_and_partial_redraw_does_not_darken_backdrop() {
+        let cfg = Config::default();
+        let mut text = TextRenderer::new();
+        let thumbs = HashMap::new();
+        let mut st = SettingsState::new();
+        st.anim_progress = 1.0;
+
+        for (sw, sh) in [(1280.0, 800.0), (1920.0, 1080.0)] {
+            st.set_tab(SettingsTab::General);
+            let b_gen = st.modal_bounds(sw, sh, 1.0);
+            st.set_tab(SettingsTab::Shortcuts);
+            let b_sc = st.modal_bounds(sw, sh, 1.0);
+            st.set_tab(SettingsTab::Wallpapers);
+            let b_wp = st.modal_bounds(sw, sh, 1.0);
+            assert_eq!(b_gen, b_sc);
+            assert_eq!(b_gen, b_wp);
+        }
+
+        st.set_tab(SettingsTab::General);
+        let mut pm = Pixmap::new(1280, 800).unwrap();
+        st.render(&mut pm, 1.0, &mut text, &cfg, &thumbs, false);
+        let (cx, cy, _, _) = st.partial_clear_bounds(1280.0, 800.0, 1.0);
+        let (px, py, _, ph) = st.modal_bounds(1280.0, 800.0, 1.0);
+        let corner_before = pm.pixel(cx as u32 + 1, cy as u32 + 1).unwrap();
+        let shadow_before = pm.pixel(px as u32 - 6, (py + ph * 0.5) as u32).unwrap();
+
+        for _ in 0..10 {
+            st.render(&mut pm, 1.0, &mut text, &cfg, &thumbs, true);
+        }
+
+        let corner_after = pm.pixel(cx as u32 + 1, cy as u32 + 1).unwrap();
+        let shadow_after = pm.pixel(px as u32 - 6, (py + ph * 0.5) as u32).unwrap();
+        assert_eq!(corner_after, corner_before);
+        assert_eq!(shadow_after, shadow_before);
     }
 }

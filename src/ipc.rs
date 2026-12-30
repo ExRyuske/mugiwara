@@ -120,11 +120,11 @@ impl IpcResponse {
 pub fn socket_path() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("strawhat.sock");
+            return PathBuf::from(xdg).join("mugiwara.sock");
         }
     }
     let uid = rustix::process::getuid().as_raw();
-    PathBuf::from(format!("/tmp/strawhat-{uid}.sock"))
+    PathBuf::from(format!("/tmp/mugiwara-{uid}.sock"))
 }
 
 pub fn bind_listener() -> Result<(UnixListener, PathBuf), String> {
@@ -133,7 +133,7 @@ pub fn bind_listener() -> Result<(UnixListener, PathBuf), String> {
         match UnixStream::connect(&path) {
             Ok(_) => {
                 return Err(format!(
-                    "strawhat daemon already running on {}",
+                    "mugiwara daemon already running on {}",
                     path.display()
                 ));
             }
@@ -157,7 +157,7 @@ pub fn send_command(cmd: &IpcCommand) -> Result<IpcResponse, String> {
     let path = socket_path();
     let mut stream = UnixStream::connect(&path).map_err(|e| {
         format!(
-            "failed to connect to strawhat daemon ({}): {e}",
+            "failed to connect to mugiwara daemon ({}): {e}",
             path.display()
         )
     })?;

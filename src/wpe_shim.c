@@ -80,11 +80,11 @@ __attribute__((constructor)) static void init_shim(void) {
         g_is_child = 1;
         return;
     }
-    const char *prof = getenv("STRAWHAT_CEF_PROFILE");
+    const char *prof = getenv("MUGIWARA_CEF_PROFILE");
     if (prof && prof[0] != '\0') {
         g_cef_profile = prof;
     }
-    const char *fps_env = getenv("STRAWHAT_WPE_FPS");
+    const char *fps_env = getenv("MUGIWARA_WPE_FPS");
     if (fps_env && fps_env[0] != '\0') {
         int v = atoi(fps_env);
         if (v > 0) {
@@ -94,11 +94,11 @@ __attribute__((constructor)) static void init_shim(void) {
             g_target_fps = v;
         }
     }
-    const char *no_msaa = getenv("STRAWHAT_WPE_NO_MSAA");
+    const char *no_msaa = getenv("MUGIWARA_WPE_NO_MSAA");
     if (no_msaa && strcmp(no_msaa, "1") == 0) {
         g_no_msaa = 1;
     }
-    const char *web_opt = getenv("STRAWHAT_WPE_WEB_OPTIMIZE");
+    const char *web_opt = getenv("MUGIWARA_WPE_WEB_OPTIMIZE");
     if (web_opt && strcmp(web_opt, "1") == 0) {
         g_web_opt = 1;
     }

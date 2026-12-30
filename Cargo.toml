@@ -1,15 +1,15 @@
 [package]
-name = "strawhat"
+name = "mugiwara"
 version = "0.2.8"
 edition = "2021"
 description = "Universal pure-Rust Wayland desktop UX daemon (Overview, App Grid, Dock, Floating WM, Zoom, Screenshot & PP-OCRv5)"
-repository = "https://github.com/ExRyuske/strawhat"
+repository = "https://github.com/ExRyuske/mugiwara"
 license = "GPL-3.0-or-later"
 keywords = ["wayland", "hyprland", "overview", "screenshot", "ocr"]
 categories = ["gui", "command-line-utilities"]
 
 [[bin]]
-name = "strawhat"
+name = "mugiwara"
 path = "src/main.rs"
 
 [dependencies]
